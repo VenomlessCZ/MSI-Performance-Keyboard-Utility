@@ -1,0 +1,80 @@
+name: Build and verify MSI Utility v1.0.3
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '.github/workflows/release-v1.0.3.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msi-utility-v1.0.3-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile fresh Windows x64 executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw 'C# compiler not found' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = Join-Path $PWD 'dist\MSI Performance Keyboard Utility.exe'
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" /win32icon:src/App.ico /win32manifest:src/app.manifest /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll /reference:System.Xml.dll src/MSIHotkeyManager.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler failed' }
+          if (-not (Test-Path -LiteralPath $exe)) { throw 'New EXE missing' }
+          $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion
+          if ($version -ne '1.0.3.0') { throw "Wrong file version: $version" }
+          $assembly = [Reflection.AssemblyName]::GetAssemblyName($exe)
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($assembly.Version.ToString() -ne '1.0.3.0' -or $machine -ne 0x8664) { throw 'Incorrect assembly version or architecture' }
+          Write-Host "Verified file and assembly version $version; x64"
+      - name: Run mock EC regression tests on compiled executable
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'dist\MSI Performance Keyboard Utility.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--ci-self-test' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'Self-test timeout' }
+          if ($p.ExitCode -ne 0) { throw "Mock EC self-test failed: $($p.ExitCode)" }
+          Write-Host 'Mock EC and shortcut mapping tests passed'
+      - name: Package verified executable
+        shell: pwsh
+        run: |
+          Copy-Item src/README.md dist/README.md
+          $exe = Get-Item -LiteralPath 'dist/MSI Performance Keyboard Utility.exe'
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  MSI Performance Keyboard Utility.exe" | Set-Content -Encoding ascii dist/SHA256.txt
+          Compress-Archive -Path dist/* -DestinationPath MSI_Performance_Keyboard_Utility_1.0.3_Windows_x64.zip
+          Write-Host "Executable SHA256: $hash"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MSI_Performance_Keyboard_Utility_1.0.3_Windows_x64
+          path: MSI_Performance_Keyboard_Utility_1.0.3_Windows_x64.zip
+          if-no-files-found: error
+          retention-days: 30
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: MSI_Performance_Keyboard_Utility_1.0.3_Windows_x64
+      - name: Publish verified portable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.3 MSI_Performance_Keyboard_Utility_1.0.3_Windows_x64.zip --target "$GITHUB_SHA" --title "MSI Performance Keyboard Utility 1.0.3" --notes-file src/README.md
