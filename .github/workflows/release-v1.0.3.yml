@@ -28,7 +28,11 @@ jobs:
           if (-not (Test-Path $csc)) { throw 'C# compiler not found' }
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = Join-Path $PWD 'dist\MSI Performance Keyboard Utility.exe'
-          & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" /win32icon:src/App.ico /win32manifest:src/app.manifest /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll /reference:System.Xml.dll src/MSIHotkeyManager.cs
+          $source = Join-Path $PWD 'src\MSIHotkeyManager.cs'
+          $icon = Join-Path $PWD 'src\App.ico'
+          $manifest = Join-Path $PWD 'src\app.manifest'
+          foreach ($file in @($source,$icon,$manifest)) { if (-not (Test-Path -LiteralPath $file)) { throw "Missing source input: $file" } }
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" "/win32icon:$icon" "/win32manifest:$manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll /reference:System.Xml.dll "$source"
           if ($LASTEXITCODE -ne 0) { throw 'Compiler failed' }
           if (-not (Test-Path -LiteralPath $exe)) { throw 'New EXE missing' }
           $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion
