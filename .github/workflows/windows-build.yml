@@ -1,0 +1,42 @@
+name: Build MSI Performance Keyboard Utility (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'MSI_Performance_Keyboard_Utility_1.0.2/Build once/**'
+      - '.github/workflows/windows-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile .NET Framework Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Compile using Windows .NET Framework C# compiler
+        shell: cmd
+        working-directory: MSI_Performance_Keyboard_Utility_1.0.2/Build once
+        run: call Build.cmd --quiet
+
+      - name: Confirm executable was created
+        shell: pwsh
+        run: |
+          $exe = 'MSI_Performance_Keyboard_Utility_1.0.2/Application/MSI Performance Keyboard Utility.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Build output missing: $exe"
+          }
+          Write-Host "Compiled EXE size:" (Get-Item -LiteralPath $exe).Length "bytes"
+
+      - name: Publish standalone EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MSI-Performance-Keyboard-Utility-v1.0.2-Windows-x64
+          path: MSI_Performance_Keyboard_Utility_1.0.2/Application/MSI Performance Keyboard Utility.exe
+          if-no-files-found: error
+          retention-days: 30
