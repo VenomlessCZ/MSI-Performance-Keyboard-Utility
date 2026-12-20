@@ -18,8 +18,8 @@ using System.Reflection;
 
 [assembly: AssemblyProduct("MSI Performance Keyboard Utility")]
 [assembly: AssemblyTitle("MSI Performance Keyboard Utility")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
 
 namespace HotkeyManager {
     enum Profile { Balanced, Extreme, Silent, Unknown }
@@ -336,10 +336,47 @@ namespace HotkeyManager {
         public void Dispose() { ForgetRestore("connection closed"); if (ec!=null) ec.Dispose(); ec=null; firmware=null; }
     }
     sealed class MainWindow : Form {
-        const int WmHotkey=0x0312;
-        const uint Alt=1, Ctrl=2, NoRepeat=0x4000;
-        [DllImport("user32.dll", SetLastError=true)] static extern bool RegisterHotKey(IntPtr hwnd,int id,uint modifiers,uint key);
-        [DllImport("user32.dll", SetLastError=true)] static extern bool UnregisterHotKey(IntPtr hwnd,int id);
+        sealed class Intent {
+            public Profile? Target; public bool? Boost;
+            public Intent(Profile p){Target=p;} public Intent(bool b){Boost=b;}
+        }
+        sealed class Projection {
+            public Profile Profile; public bool Boost; public Profile? Restore;
+            public void Apply(Intent intent){
+                if(intent.Boost.HasValue){bool b=intent.Boost.Value;if(b==Boost)return;
+                    if(b){Restore=Profile;Profile=HotkeyManager.Profile.Extreme;}
+                    else {Profile=Restore??HotkeyManager.Profile.Extreme;Restore=null;}Boost=b;
+                }else if(!Boost && intent.Target.HasValue)Profile=intent.Target.Value;
+            }
+        }
+        readonly List<Intent> intents=new List<Intent>();
+        Intent activeIntent;
+        Projection Project(){
+            var p=new Projection{Profile=state==null?Profile.Unknown:state.Profile,Boost=state!=null && state.BoostOn,Restore=displayedRestore};
+            if(activeIntent!=null)p.Apply(activeIntent);foreach(var i in intents)p.Apply(i);return p;
+        }
+        static void AddIntent(List<Intent> list,Intent intent){
+            if(list.Count>0 && list[list.Count-1].Boost.HasValue==intent.Boost.HasValue)list[list.Count-1]=intent;
+            else list.Add(intent);
+        }
+        internal static void TestQueue(){
+            var p=new Projection{Profile=Profile.Balanced};
+            var q=new List<Intent>();AddIntent(q,new Intent(Profile.Silent));AddIntent(q,new Intent(Profile.Extreme));AddIntent(q,new Intent(true));AddIntent(q,new Intent(false));AddIntent(q,new Intent(Profile.Silent));
+            if(q.Count!=3)throw new Exception("Queue coalescing failed");
+            foreach(var i in q)p.Apply(i);
+            if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Queue projection failed");
+            p.Apply(new Intent(true));p.Apply(new Intent(false));if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Boost restoration projection failed");
+            p.Apply(new Intent(true));p.Apply(new Intent(Profile.Balanced));if(!p.Boost || p.Profile!=Profile.Extreme)throw new Exception("Profile while boosted");
+            var mock=new MockEc{AutoBattery=true};
+            using(var backend=new Backend(mock,_=>{})){
+                State verified=backend.Refresh(true);
+                foreach(var i in new[]{new Intent(Profile.Silent),new Intent(true),new Intent(false),new Intent(Profile.Extreme)}){
+                    verified=i.Boost.HasValue?backend.ToggleBoost(verified):backend.SetProfile(i.Target.Value,verified);
+                    if(!verified.Stable || !verified.Known)throw new Exception("Queue lost verified state");
+                }
+                if(verified.Profile!=Profile.Extreme || verified.BoostOn || backend.RestoreProfile.HasValue)throw new Exception("Sequential queue regression");
+            }
+        }
         readonly Backend backend;
         readonly System.Windows.Forms.Timer poll=new System.Windows.Forms.Timer { Interval=4000 };
         readonly string logPath;
@@ -347,18 +384,22 @@ namespace HotkeyManager {
         readonly Label hardware=new Label(), status=new Label(), current=new Label(), keysStatus=new Label();
         readonly Button refresh=new Button(), boost=new Button(), copy=new Button(), settingsButton=new Button();
         readonly Dictionary<Profile,Button> tiles=new Dictionary<Profile,Button>();
-        readonly Form settingsWindow=new Form(), diagnosticsWindow=new Form();
+        readonly Panel settingsWindow=new Panel(), diagnosticsWindow=new Panel(), homePage=new Panel(), pageHost=new Panel();
+        readonly Button homeNav=new Button(), diagNav=new Button();
+
         bool editingSettings;
-        int modifier=0xA3, profileKey=0x28, boostKey=0x26, fallbackProfile=0x28, fallbackBoost=0x26;
-        uint fallbackModifiers=Ctrl|Alt;
+        int modifier=0xA3, profileKey=0x28, boostModifier=0xA3, boostKey=0x26;
+        int recording=-1, heldModifier;
+        readonly int[] draft=new int[4];
+        readonly Button[] recordButtons={new Button(),new Button()};
+        string appearance="System"; bool dark;
+        readonly System.Windows.Forms.Timer themeTimer=new System.Windows.Forms.Timer{Interval=1000};
         string shortcutPath;
         int startupDelay=10;
         readonly Label startupStatus=new Label();
         readonly CheckBox arm=new CheckBox(), hotkeys=new CheckBox(), indicatorBox=new CheckBox();
         readonly ProfileIndicator indicator=new ProfileIndicator();
         string indicatorPath;
-        Profile? requestedProfile;
-        Profile? queuedProfile;
         bool selectionChanged;
         readonly TextBox details=new TextBox();
         readonly NotifyIcon tray=new NotifyIcon();
@@ -366,7 +407,6 @@ namespace HotkeyManager {
         IntPtr hook;
         HookProc hookProc;
         readonly HashSet<int> swallowed=new HashSet<int>();
-        bool rightCtrl;
         Profile? selection;
         bool? boostSelection;
         static readonly Profile[] selectionOrder={Profile.Extreme,Profile.Balanced,Profile.Silent};
@@ -380,8 +420,8 @@ namespace HotkeyManager {
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
         State state;
         Profile? displayedRestore;
-        bool busy, polling, registered, closing, failed, confirming;
-        bool startup=true;
+        bool busy, polling, closing, failed, confirming;
+        bool startup=true; bool aiDetected;
         Action pending;
         readonly Overlay overlay=new Overlay();
 
@@ -392,43 +432,46 @@ namespace HotkeyManager {
             shortcutPath=Path.Combine(Path.GetDirectoryName(logPath),"shortcuts.txt"); LoadShortcuts();
             if(File.Exists(logPath) && new FileInfo(logPath).Length>1024*1024) { string previous=logPath+".previous"; if(File.Exists(previous)) File.Delete(previous); File.Move(logPath,previous); }
             backend=new Backend(Log);
-            Text="MSI Performance Keyboard Utility  |  1.0.3"; StartPosition=FormStartPosition.CenterScreen;
-            ClientSize=new Size(530,405); MinimumSize=new Size(510,400); AutoScaleMode=AutoScaleMode.Font;
+            Text="MSI Performance Keyboard Utility  |  1.0.4"; StartPosition=FormStartPosition.CenterScreen;
+            ClientSize=new Size(600,680); MinimumSize=new Size(580,620); AutoScaleMode=AutoScaleMode.Font;
             Font=new Font("Segoe UI",10f); BackColor=Color.FromArgb(245,246,248);
             var root=Layout(8,18,new[]{38,38,28,112,32,55,44});
-            Controls.Add(root);
+            var shell=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Padding=new Padding(8)};
+            shell.RowStyles.Add(new RowStyle(SizeType.Absolute,42));shell.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            var tabs=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1};
+            foreach(var button in new[]{homeNav,diagNav,settingsButton}){tabs.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100f/3));ButtonStyle(button);tabs.Controls.Add(button);}
+            homeNav.Text="Home";diagNav.Text="Diagnostics";settingsButton.Text="Settings";
+            shell.Controls.Add(tabs,0,0);pageHost.Dock=DockStyle.Fill;shell.Controls.Add(pageHost,0,1);Controls.Add(shell);
+            foreach(var page in new[]{homePage,diagnosticsWindow,settingsWindow}){page.Dock=DockStyle.Fill;pageHost.Controls.Add(page);page.Hide();}
+            homePage.Controls.Add(root);homePage.Show();
+            homeNav.Click+=(a,b)=>ShowPage(homePage);diagNav.Click+=(a,b)=>ShowPage(diagnosticsWindow);
+            settingsButton.Click+=(a,b)=>ShowPage(settingsWindow);
+
             var title=new Label {Text="MSI Performance Keyboard Utility",Font=new Font("Segoe UI Semibold",16f),Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft};
             root.Controls.Add(title,0,0);
             status.Text="Checking hardware..."; status.Dock=DockStyle.Fill; status.AutoEllipsis=true; status.TextAlign=ContentAlignment.MiddleLeft;
             root.Controls.Add(status,0,1);
             root.Controls.Add(new Label{Text="Performance profile",Dock=DockStyle.Fill,Font=new Font("Segoe UI Semibold",11f)},0,2);
             var tileRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=new Padding(0)};
-            for(int i=0;i<3;i++){tileRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100f/3));Profile p=selectionOrder[i];var tile=new Button{Dock=DockStyle.Fill,Text=NameOf(p),TextImageRelation=TextImageRelation.ImageAboveText,FlatStyle=FlatStyle.Flat,BackColor=Color.White,ForeColor=Color.FromArgb(40,45,53),Margin=new Padding(3),AccessibleName=NameOf(p)};tile.FlatAppearance.BorderColor=Color.FromArgb(210,215,223);tile.Image=Overlay.SymbolImage(i);tiles[p]=tile;tile.Click+=(sender,args)=>Perform("Profile",()=>backend.SetProfile(p,state),p);tileRow.Controls.Add(tile,i,0);}
+            for(int i=0;i<3;i++){tileRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100f/3));Profile p=selectionOrder[i];var tile=new Button{Dock=DockStyle.Fill,Text=NameOf(p),TextImageRelation=TextImageRelation.ImageAboveText,FlatStyle=FlatStyle.Flat,BackColor=Color.White,ForeColor=Color.FromArgb(40,45,53),Margin=new Padding(3),AccessibleName=NameOf(p)};tile.FlatAppearance.BorderColor=Color.FromArgb(210,215,223);tile.Image=Overlay.SymbolImage(i);tiles[p]=tile;tile.Click+=(sender,args)=>Submit(new Intent(p));tileRow.Controls.Add(tile,i,0);}
             root.Controls.Add(tileRow,0,3);
             current.Text="EC profile: Not verified";current.Dock=DockStyle.Fill;current.TextAlign=ContentAlignment.MiddleLeft;root.Controls.Add(current,0,4);
             var fanRow=Row();fanRow.Controls.Add(new Label{Text="Cooler Boost",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,Font=new Font("Segoe UI Semibold",11f)},0,0);boost.Text="Unavailable";ButtonStyle(boost);fanRow.Controls.Add(boost,1,0);root.Controls.Add(fanRow,0,5);
-            var nav=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};for(int i=0;i<3;i++)nav.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100f/3));var hideButton=new Button{Text="Hide to tray"};var logButton=new Button{Text="Diagnostics"};settingsButton.Text="Settings";foreach(Button button in new[]{hideButton,logButton,settingsButton})ButtonStyle(button);nav.Controls.Add(hideButton,0,0);nav.Controls.Add(logButton,1,0);nav.Controls.Add(settingsButton,2,0);root.Controls.Add(nav,0,6);
-            // Separate diagnostics window. The log continues collecting while hidden.
-            ConfigureWindow(diagnosticsWindow,"Diagnostics",new Size(700,470));
+            var hideButton=new Button{Text="Hide to tray"};ButtonStyle(hideButton);root.Controls.Add(hideButton,0,6);
             var diag=Layout(3,14,new[]{54});diag.RowStyles.Clear();diag.RowStyles.Add(new RowStyle(SizeType.Absolute,54));diag.RowStyles.Add(new RowStyle(SizeType.Percent,100));diag.RowStyles.Add(new RowStyle(SizeType.Absolute,44));diagnosticsWindow.Controls.Add(diag);
             hardware.Dock=DockStyle.Fill;hardware.Text="Checking hardware and EC firmware...";diag.Controls.Add(hardware,0,0);
             var diagButtons=Row();refresh.Text="Refresh / diagnose";copy.Text="Copy log";ButtonStyle(refresh);ButtonStyle(copy);diagButtons.Controls.Add(refresh,0,0);diagButtons.Controls.Add(copy,1,0);diag.Controls.Add(diagButtons,0,2);
-            logButton.Click+=(sender,args)=>{if(!diagnosticsWindow.Visible){try{lock(logLock)if(File.Exists(logPath))details.Text=File.ReadAllText(logPath);details.SelectionStart=details.TextLength;details.ScrollToCaret();}catch{}diagnosticsWindow.Show(this);}else diagnosticsWindow.Activate();};
-            // Settings are live except shortcut mappings, which have an explicit Apply button.
-            ConfigureWindow(settingsWindow,"Settings",new Size(535,510));
-            var settings=Layout(12,16,new[]{30,36,36,35,34,32,32,32,32,36,36});settingsWindow.Controls.Add(settings);
+            var settings=Layout(13,16,new[]{30,36,36,35,34,32,40,40,36,30,38,38,36});settings.AutoScroll=true;settingsWindow.Controls.Add(settings);
             settings.Controls.Add(new Label{Text="General",Dock=DockStyle.Fill,Font=new Font("Segoe UI Semibold",12f)},0,0);
             arm.Text="Enable hardware controls (this session)";arm.Dock=DockStyle.Fill;settings.Controls.Add(arm,0,1);
             hotkeys.Text="Enable global shortcuts (click a key field to change it)";hotkeys.Dock=DockStyle.Fill;hotkeys.Checked=ReadSetting("hotkeys.enabled","1")!="0";settings.Controls.Add(hotkeys,0,5);
-            settingsButton.Click+=(sender,args)=>{if(busy || closing)return;editingSettings=true;pending=null;UpdateUi();try{settingsWindow.ShowDialog(this);}finally{editingSettings=false;UpdateUi();}};
-            
             var startupBox=new CheckBox { Text="Run at Windows sign-in (start in tray)", Dock=DockStyle.Fill, AutoSize=true };
             settings.Controls.Add(startupBox,0,2);
             startupDelay=Math.Max(0,Math.Min(120,ReadIntSetting("startup.delay",10))); startupBox.Checked=StartupTask.Exists();
             var delayBox=new NumericUpDown{Minimum=0,Maximum=120,Value=startupDelay,Width=65};var repair=new Button{Text="Repair startup",AutoSize=true};var delayRow=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false};delayRow.Controls.Add(new Label{Text="Startup delay (seconds)",AutoSize=true,Margin=new Padding(0,7,8,0)});delayRow.Controls.Add(delayBox);delayRow.Controls.Add(repair);settings.Controls.Add(delayRow,0,3);
             startupStatus.Dock=DockStyle.Fill;startupStatus.AutoEllipsis=true;settings.Controls.Add(startupStatus,0,4);
             Action startupCheck=()=>{startupStatus.Text=!startupBox.Checked?"Startup disabled":StartupTask.Matches(startupDelay)?"Startup registered and verified":"Startup registration needs repair";};
-            Action repairStartup=()=>{try{StartupTask.Set(startupBox.Checked,startupDelay);startupCheck();Log(startupStatus.Text);}catch(Exception ex){startupStatus.Text="Startup repair failed";Log(ex.Message);MessageBox.Show(settingsWindow,ex.Message,"Startup");}};
+            Action repairStartup=()=>{try{StartupTask.Set(startupBox.Checked,startupDelay);startupCheck();Log(startupStatus.Text);}catch(Exception ex){startupStatus.Text="Startup repair failed";Log(ex.Message);MessageBox.Show(this,ex.Message,"Startup");}};
             repair.Click+=(sender,args)=>repairStartup();delayBox.ValueChanged+=(sender,args)=>{startupDelay=(int)delayBox.Value;WriteSetting("startup.delay",startupDelay.ToString());if(startupBox.Checked)repairStartup();};
             startupCheck();
             bool startupUpdating=false;
@@ -437,7 +480,7 @@ namespace HotkeyManager {
                 try { StartupTask.Set(startupBox.Checked,startupDelay); startupCheck(); }
                 catch(Exception ex) { MessageBox.Show(this,ex.Message,"Windows startup",MessageBoxButtons.OK,MessageBoxIcon.Error); startupUpdating=true;startupBox.Checked=StartupTask.Exists();startupUpdating=false; }
             };
-            indicatorBox.Text="Show performance indicator (top right)";
+            indicatorBox.Text="Show performance indicator";
             indicatorBox.Dock=DockStyle.Fill; indicatorBox.AutoSize=true;
             var indicatorRow=Row(); indicatorRow.Controls.Add(indicatorBox,0,0);
             var sizeBox=new NumericUpDown { Minimum=4, Maximum=20, Value=9, Dock=DockStyle.Fill };
@@ -445,7 +488,7 @@ namespace HotkeyManager {
             try { int n; if(File.Exists(sizePath) && int.TryParse(File.ReadAllText(sizePath),out n))sizeBox.Value=Math.Max(4,Math.Min(20,n)); } catch {}
             var sizePanel=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
             sizePanel.Controls.Add(new Label {Text="Size (px)",AutoSize=true});sizeBox.Width=55;sizePanel.Controls.Add(sizeBox);
-            indicatorRow.Controls.Add(sizePanel,1,0);settings.Controls.Add(indicatorRow,0,10);
+            indicatorRow.Controls.Add(sizePanel,1,0);settings.Controls.Add(indicatorRow,0,11);
             indicator.SetSizeDip((int)sizeBox.Value);
             sizeBox.ValueChanged+=(sender,args)=>{indicator.SetSizeDip((int)sizeBox.Value);try{File.WriteAllText(sizePath,sizeBox.Value.ToString());}catch(Exception ex){Log("Indicator size setting: "+ex.Message);}};
             try { indicatorBox.Checked=!File.Exists(indicatorPath) || File.ReadAllText(indicatorPath).Trim()!="0"; }
@@ -457,25 +500,36 @@ namespace HotkeyManager {
             };
             details.Multiline=true; details.ReadOnly=true;details.ScrollBars=ScrollBars.Vertical;details.WordWrap=true;details.Dock=DockStyle.Fill;details.Margin=new Padding(0,8,0,0);details.BackColor=Color.White;details.Font=new Font("Consolas",8.5f); diag.Controls.Add(details,0,1);
             AddShortcutSettings(settings);
+            var position=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Fill};position.Items.AddRange(new[]{"Top right","Top left"});position.SelectedIndex=ReadSetting("indicator.position","right")=="left"?1:0;
+            indicator.SetPosition(position.SelectedIndex==1);
+            position.SelectedIndexChanged+=(a,b)=>{indicator.SetPosition(position.SelectedIndex==1);WriteSetting("indicator.position",position.SelectedIndex==1?"left":"right");};
+            var positionRow=Row();positionRow.Controls.Add(new Label{Text="Indicator position",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);positionRow.Controls.Add(position,1,0);settings.Controls.Add(positionRow,0,12);
+            appearance=ReadSetting("appearance","System");if(!new[]{"System","Light","Dark"}.Contains(appearance))appearance="System";
+            var theme=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Fill};theme.Items.AddRange(new[]{"System","Light","Dark"});theme.SelectedItem=appearance;
+            var themeRow=Row();themeRow.Controls.Add(new Label{Text="Appearance",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);themeRow.Controls.Add(theme,1,0);settings.Controls.Add(themeRow,0,10);
+            theme.SelectedIndexChanged+=(a,b)=>{appearance=(string)theme.SelectedItem;WriteSetting("appearance",appearance);ApplyTheme(true);};
+            themeTimer.Tick+=(a,b)=>ApplyTheme(false);themeTimer.Start();ApplyTheme(true);
+            Deactivate+=(a,b)=>StopRecording();
+
             Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); tray.Icon=Icon; tray.Text="MSI Performance Keyboard Utility";
             var menu=new ContextMenuStrip(); menu.Items.Add("Open",null,(sender,args)=>RestoreWindow()); menu.Items.Add("Exit",null,(sender,args)=>{exitRequested=true;Close();}); tray.ContextMenuStrip=menu;
             tray.MouseClick+=(sender,args)=>{if(args.Button==MouseButtons.Left)RestoreWindow();}; tray.DoubleClick+=(sender,args)=>RestoreWindow(); hideButton.Click+=(sender,args)=>HideToTray();
             refresh.Click+=(s,e)=>{bool reconnect=failed || !backend.Ready; if(polling){if(pending!=null)return;pending=()=>Run("Diagnostics",()=>reconnect?backend.Connect():backend.Refresh(true),true);return;} Run("Diagnostics",()=>reconnect?backend.Connect():backend.Refresh(true),true);};
             poll.Tick+=(s,e)=>{if(!busy && !polling && !confirming && !closing && !failed && backend.Ready)Run("Refresh",()=>backend.Refresh(),false,true);};
-            boost.Click+=(s,e)=>Perform("Cooler Boost",()=>backend.ToggleBoost(state));
-            arm.CheckedChanged+=(s,e)=>UpdateUi();
-            hotkeys.CheckedChanged+=(s,e)=>{WriteSetting("hotkeys.enabled",hotkeys.Checked?"1":"0");UpdateUi();};
-            copy.Click+=(s,e)=>{ try { string t; lock(logLock) t=File.ReadAllText(logPath); Clipboard.SetText(t); status.Text="Diagnostic log copied"; } catch(Exception ex) { status.Text=ex.Message; } };
-            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.3 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
+            boost.Click+=(s,e)=>{if(CanWrite)Submit(new Intent(!Project().Boost));};
+            arm.CheckedChanged+=(s,e)=>{if(!arm.Checked){intents.Clear();CancelSelection();}UpdateUi();};
+            hotkeys.CheckedChanged+=(s,e)=>{if(!hotkeys.Checked)CancelSelection();WriteSetting("hotkeys.enabled",hotkeys.Checked?"1":"0");UpdateUi();};
+            copy.Click+=(s,e)=>{ try { string t; lock(logLock) t=File.ReadAllText(logPath); Clipboard.SetText(t); hardware.Text="Diagnostic log copied to clipboard."; } catch(Exception ex) { hardware.Text=ex.Message; } };
+            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.4 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
             FormClosing+=(s,e)=>{
                 if(!exitRequested && e.CloseReason==CloseReason.UserClosing && arm.Checked){
                     CancelSelection();confirming=true; var choice=MessageBox.Show(this,"Hardware control is enabled.\n\nYes: Hide to system tray and keep shortcuts active.\nNo: Exit completely and stop shortcuts.\nCancel: Keep window open.\n\nExiting does not change the current fan/profile setting.","MSI Performance Keyboard Utility",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);confirming=false;
                     if(choice==DialogResult.Yes){e.Cancel=true;HideToTray();return;} if(choice==DialogResult.Cancel){e.Cancel=true;return;} exitRequested=true;
                 }
-                if(busy || polling){e.Cancel=true;closeAfterWork=true;pending=null;poll.Stop();status.Text="Exiting after active operation...";return;}
-                closing=true;selectionWatch.Stop();selectionWatch.Dispose();poll.Stop();poll.Dispose();RemoveHotkeys();RemoveHook();tray.Visible=false;tray.ContextMenuStrip.Dispose();tray.Dispose();overlay.Dispose();indicator.Dispose();settingsWindow.Dispose();diagnosticsWindow.Dispose();foreach(var tile in tiles.Values)if(tile.Image!=null)tile.Image.Dispose();backend.Dispose();
+                if(busy || polling){e.Cancel=true;closeAfterWork=true;pending=null;intents.Clear();poll.Stop();status.Text="Exiting after active operation...";return;}
+                closing=true;selectionWatch.Stop();selectionWatch.Dispose();poll.Stop();poll.Dispose();RemoveHook();tray.Visible=false;tray.ContextMenuStrip.Dispose();tray.Dispose();overlay.Dispose();indicator.Dispose();themeTimer.Stop();themeTimer.Dispose();foreach(var tile in tiles.Values)if(tile.Image!=null)tile.Image.Dispose();backend.Dispose();
             };
-            selectionWatch.Tick+=(s,e)=>{if((selection.HasValue || boostSelection.HasValue) && GetAsyncKeyState(modifier)>=0) {rightCtrl=false;CancelSelection();}};
+            selectionWatch.Tick+=(s,e)=>{if(heldModifier!=0 && GetAsyncKeyState(heldModifier)>=0){heldModifier=0;CancelSelection();}};
             selectionWatch.Start();
             UpdateUi();
         }
@@ -483,42 +537,53 @@ namespace HotkeyManager {
             var result=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(pad),ColumnCount=1,RowCount=rows};result.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             foreach(int h in heights)result.RowStyles.Add(new RowStyle(SizeType.Absolute,h));result.RowStyles.Add(new RowStyle(SizeType.Percent,100));return result;
         }
-        void ConfigureWindow(Form window,string name,Size size){window.Text=name+" — MSI Performance Keyboard Utility";window.ClientSize=size;window.MinimumSize=new Size(size.Width,size.Height);window.StartPosition=FormStartPosition.CenterParent;window.ShowInTaskbar=false;window.Font=Font;window.BackColor=BackColor;window.AutoScaleMode=AutoScaleMode.Font;window.FormClosing+=(sender,args)=>{if(!closing && args.CloseReason==CloseReason.UserClosing){args.Cancel=true;if(window==settingsWindow)window.DialogResult=DialogResult.Cancel;window.Hide();}};}
+        void ShowPage(Panel page){
+            StopRecording(); foreach(var p in new[]{homePage,diagnosticsWindow,settingsWindow})p.Visible=p==page;page.BringToFront();
+            editingSettings=page==settingsWindow;CancelSelection();UpdateUi();
+        }
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
+        bool SystemDark(){try{using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))return key!=null && Convert.ToInt32(key.GetValue("AppsUseLightTheme",1))==0;}catch{return false;}}
+        void ApplyTheme(bool force){
+            bool next=appearance=="Dark" || (appearance=="System" && SystemDark());if(!force && dark==next)return;dark=next;
+            PaintTheme(this);foreach(var p in tiles){var old=p.Value.Image;p.Value.Image=Overlay.SymbolImage(Array.IndexOf(selectionOrder,p.Key),dark?Color.White:Color.FromArgb(50,62,78));if(old!=null)old.Dispose();}
+            try{int d=dark?1:0;if(DwmSetWindowAttribute(Handle,20,ref d,4)!=0)DwmSetWindowAttribute(Handle,19,ref d,4);}catch{}
+            if(backend!=null)UpdateUi();
+        }
+        void PaintTheme(Control c){
+            Color bg=dark?Color.FromArgb(28,30,35):Color.FromArgb(245,246,248), surface=dark?Color.FromArgb(43,46,54):Color.White;
+            c.ForeColor=dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53);c.BackColor=(c is Button || c is TextBox || c is ComboBox || c is NumericUpDown)?surface:bg;
+            var button=c as Button;if(button!=null){button.UseVisualStyleBackColor=false;button.FlatStyle=FlatStyle.Flat;button.FlatAppearance.BorderColor=dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223);}
+            foreach(Control child in c.Controls)PaintTheme(child);
+        }
         string ReadSetting(string name,string fallback){try{string p=Path.Combine(Path.GetDirectoryName(logPath),name);return File.Exists(p)?File.ReadAllText(p).Trim():fallback;}catch{return fallback;}}
         int ReadIntSetting(string name,int fallback){int n;return int.TryParse(ReadSetting(name,""),out n)?n:fallback;}
         void WriteSetting(string name,string value){try{File.WriteAllText(Path.Combine(Path.GetDirectoryName(logPath),name),value);}catch(Exception ex){Log("Setting not saved: "+ex.Message);}}
         static readonly int[] modifierKeys={0xA3,0xA2,0xA1,0xA0,0xA5,0xA4};
         static readonly string[] modifierNames={"Right Ctrl","Left Ctrl","Right Shift","Left Shift","Right Alt","Left Alt"};
-        static readonly uint[] fallbackOptions={Ctrl|Alt,Ctrl|4,Alt|4};
-        static readonly string[] fallbackNames={"Ctrl + Alt","Ctrl + Shift","Alt + Shift"};
-        static bool ValidKey(int k){return (k>=0x25 && k<=0x28)||(k>=0x41 && k<=0x5A)||(k>=0x30 && k<=0x39)||(k>=0x70 && k<=0x7B);}
-        internal static bool ValidMapping(int m,int p,int b,uint f,int fp,int fb){return modifierKeys.Contains(m) && fallbackOptions.Contains(f) && ValidKey(p) && ValidKey(b) && ValidKey(fp) && ValidKey(fb) && p!=b && fp!=fb;}
-        void LoadShortcuts(){try{var v=File.ReadAllText(shortcutPath).Split(',').Select(int.Parse).ToArray();if(v.Length==6 && ValidMapping(v[0],v[1],v[2],(uint)v[3],v[4],v[5])){modifier=v[0];profileKey=v[1];boostKey=v[2];fallbackModifiers=(uint)v[3];fallbackProfile=v[4];fallbackBoost=v[5];}}catch{}}
-        static string KeyName(int k){return ((Keys)k).ToString();}
-        static TextBox CaptureKey(int key){var box=new TextBox{ReadOnly=true,Width=75,Text=KeyName(key),Tag=key,ShortcutsEnabled=false};box.PreviewKeyDown+=(sender,args)=>{if(ValidKey((int)args.KeyCode))args.IsInputKey=true;};box.KeyDown+=(sender,args)=>{if(ValidKey((int)args.KeyCode)){box.Tag=(int)args.KeyCode;box.Text=KeyName((int)args.KeyCode);}args.SuppressKeyPress=true;};return box;}
+        static bool ValidKey(int k){return (k>=0x25 && k<=0x28)||(k>=0x41 && k<=0x5A)||(k>=0x30 && k<=0x39)||(k>=0x70 && k<=0x7B)||(k>=0x21 && k<=0x24)||(k>=0x2D && k<=0x2E);}
+        internal static bool ValidMapping(int m,int p,int bm,int b){return ((m==0 && p==0)||(modifierKeys.Contains(m)&&ValidKey(p))) && ((bm==0 && b==0)||(modifierKeys.Contains(bm)&&ValidKey(b))) && (m==0 || bm==0 || m!=bm || p!=b);}
+        void LoadShortcuts(){
+            try{var v=File.ReadAllText(shortcutPath+".v2").Split(',').Select(int.Parse).ToArray();if(v.Length==4 && ValidMapping(v[0],v[1],v[2],v[3])){modifier=v[0];profileKey=v[1];boostModifier=v[2];boostKey=v[3];return;}}catch{}
+            try{var v=File.ReadAllText(shortcutPath).Split(',').Select(int.Parse).ToArray();if(v.Length==6 && ValidMapping(v[0],v[1],v[0],v[2])){modifier=boostModifier=v[0];profileKey=v[1];boostKey=v[2];}}catch{}
+        }
+        static string BindingName(int m,int k){return m==0?"Disabled":modifierNames[Array.IndexOf(modifierKeys,m)]+" + "+((Keys)k).ToString();}
+        void UpdateRecordButtons(){for(int i=0;i<2;i++)recordButtons[i].Text=recording==i?"Press modifier + key (Esc cancels)":BindingName(draft[i*2],draft[i*2+1]);}
+        void StopRecording(){recording=-1;UpdateRecordButtons();}
         void AddShortcutSettings(TableLayoutPanel layout){
-            var mod=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=125};mod.Items.AddRange(modifierNames);mod.SelectedIndex=Array.IndexOf(modifierKeys,modifier);
-            var fallback=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=125};fallback.Items.AddRange(fallbackNames);fallback.SelectedIndex=Array.IndexOf(fallbackOptions,fallbackModifiers);
-            var p=CaptureKey(profileKey);var b=CaptureKey(boostKey);var fp=CaptureKey(fallbackProfile);var fb=CaptureKey(fallbackBoost);
-            
-            string[] labels={"Profile selector","Cooler Boost","Fallback profile","Fallback boost"};
-            for(int i=0;i<4;i++){var line=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,Margin=new Padding(0)};line.Controls.Add(new Label{Text=labels[i],Width=157,Margin=new Padding(0,7,0,0)});if(i==0)line.Controls.Add(mod);else if(i==2)line.Controls.Add(fallback);else line.Controls.Add(new Label{Text="Same modifier",Width=125,Margin=new Padding(3,7,3,0)});line.Controls.Add(new Label{Text="+",AutoSize=true,Margin=new Padding(0,7,0,0)});line.Controls.Add(new[]{p,b,fp,fb}[i]);layout.Controls.Add(line,0,6+i);}
-            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft};var save=new Button{Text="Apply shortcuts",AutoSize=true};var reset=new Button{Text="Restore defaults",AutoSize=true};var close=new Button{Text="Close",AutoSize=true};buttons.Controls.Add(close);buttons.Controls.Add(save);buttons.Controls.Add(reset);layout.Controls.Add(buttons,0,11);
-            Action<int,int,int,uint,int,int> set=(m,pk,bk,f,fpk,fbk)=>{mod.SelectedIndex=Array.IndexOf(modifierKeys,m);fallback.SelectedIndex=Array.IndexOf(fallbackOptions,f);var boxes=new[]{p,b,fp,fb};var codes=new[]{pk,bk,fpk,fbk};for(int i=0;i<4;i++){boxes[i].Tag=codes[i];boxes[i].Text=KeyName(codes[i]);}};
-            reset.Click+=(sender,args)=>set(0xA3,0x28,0x26,Ctrl|Alt,0x28,0x26);
-            close.Click+=(sender,args)=>{settingsWindow.DialogResult=DialogResult.OK;settingsWindow.Hide();};
-            settingsWindow.VisibleChanged+=(sender,args)=>{if(settingsWindow.Visible)set(modifier,profileKey,boostKey,fallbackModifiers,fallbackProfile,fallbackBoost);};
-            save.Click+=(sender,args)=>{
-                int m=modifierKeys[mod.SelectedIndex],pk=(int)p.Tag,bk=(int)b.Tag,fpk=(int)fp.Tag,fbk=(int)fb.Tag;uint f=fallbackOptions[fallback.SelectedIndex];
-                if(!ValidMapping(m,pk,bk,f,fpk,fbk)){MessageBox.Show(settingsWindow,"Choose different keys for each action within a shortcut group.","Shortcut conflict");return;}
-                bool x=RegisterHotKey(Handle,101,f|NoRepeat,(uint)fbk),y=RegisterHotKey(Handle,102,f|NoRepeat,(uint)fpk);if(x)UnregisterHotKey(Handle,101);if(y)UnregisterHotKey(Handle,102);
-                if(!x || !y){MessageBox.Show(settingsWindow,"A fallback shortcut is already registered by Windows or another app. Choose different keys.","Shortcut conflict");return;}
-                modifier=m;profileKey=pk;boostKey=bk;fallbackModifiers=f;fallbackProfile=fpk;fallbackBoost=fbk;
-                WriteSetting("shortcuts.txt",String.Join(",",new[]{m,pk,bk,(int)f,fpk,fbk}));Log("Shortcut settings saved.");MessageBox.Show(settingsWindow,"Shortcuts saved. They will be active when Settings is closed.","Shortcuts");
-            };
+            draft[0]=modifier;draft[1]=profileKey;draft[2]=boostModifier;draft[3]=boostKey;
+            for(int i=0;i<2;i++){int index=i;var line=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1};line.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,125));line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));line.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,75));
+                line.Controls.Add(new Label{Text=i==0?"Profile selector":"Cooler Boost",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);ButtonStyle(recordButtons[i]);line.Controls.Add(recordButtons[i],1,0);
+                var disable=new Button{Text="Disable"};ButtonStyle(disable);line.Controls.Add(disable,2,0);
+                recordButtons[i].Click+=(a,b)=>{CancelSelection();recording=index;heldModifier=0;EnableHook();if(hook==IntPtr.Zero)recording=-1;UpdateRecordButtons();};
+                disable.Click+=(a,b)=>{StopRecording();draft[index*2]=draft[index*2+1]=0;UpdateRecordButtons();};layout.Controls.Add(line,0,6+i);}
+            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill};var save=new Button{Text="Apply shortcuts",AutoSize=true};var reset=new Button{Text="Restore defaults",AutoSize=true};buttons.Controls.Add(save);buttons.Controls.Add(reset);layout.Controls.Add(buttons,0,8);
+            keysStatus.Dock=DockStyle.Fill;layout.Controls.Add(keysStatus,0,9);
+            reset.Click+=(a,b)=>{StopRecording();draft[0]=draft[2]=0xA3;draft[1]=0x28;draft[3]=0x26;UpdateRecordButtons();};
+            save.Click+=(a,b)=>{StopRecording();if(!ValidMapping(draft[0],draft[1],draft[2],draft[3])){MessageBox.Show(this,"Select different shortcuts for each action.","Shortcut conflict");return;}modifier=draft[0];profileKey=draft[1];boostModifier=draft[2];boostKey=draft[3];WriteSetting("shortcuts.txt.v2",String.Join(",",draft));Log("Shortcut settings saved.");UpdateUi();};
+            UpdateRecordButtons();
         }
         static int NormalizeModifier(int vk,int flags,int scan){if(vk==0x11)return (flags&1)!=0?0xA3:0xA2;if(vk==0x12)return (flags&1)!=0?0xA5:0xA4;if(vk==0x10)return scan==0x36?0xA1:0xA0;return vk;}
-        bool OtherModifiersUp(){foreach(int key in modifierKeys)if(key!=modifier && GetAsyncKeyState(key)<0)return false;return GetAsyncKeyState(0x5B)>=0 && GetAsyncKeyState(0x5C)>=0;}
+        bool OtherModifiersUp(int modifier){foreach(int key in modifierKeys)if(key!=modifier && GetAsyncKeyState(key)<0)return false;return GetAsyncKeyState(0x5B)>=0 && GetAsyncKeyState(0x5C)>=0;}
         State ConnectWithRetry(){for(int attempt=1;attempt<=3;attempt++){try{Log("Startup read-only initialization attempt "+attempt+"/3");State result=backend.Connect();if(result.Known && result.Stable || attempt==3)return result;}catch(Exception ex){Log("Startup initialization attempt failed: "+ex.Message);if(attempt==3)throw;}Thread.Sleep(5000);}throw new InvalidOperationException("Startup diagnostics failed.");}
         static TableLayoutPanel Row() { var row=new TableLayoutPanel{ Dock=DockStyle.Fill,ColumnCount=2, Margin=new Padding(0) };row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,160));return row; }
         static void ButtonStyle(Button b) { b.Dock=DockStyle.Fill;b.Margin=new Padding(3,4,0,4);b.FlatStyle=FlatStyle.System; }
@@ -531,23 +596,23 @@ namespace HotkeyManager {
             try { if(InvokeRequired) BeginInvoke(new Action(()=>AppendLog(line)));else AppendLog(line); }catch(InvalidOperationException){}
         }
         void AppendLog(string line) { if(!closing && !IsDisposed) { details.AppendText(line+Environment.NewLine); if(details.TextLength>24000) details.Text=details.Text.Substring(details.TextLength-20000); details.SelectionStart=details.TextLength;details.ScrollToCaret(); } }
-        bool CanPreview { get {return !editingSettings && !closing && !closeAfterWork && !confirming && !failed && state!=null && state.Known && state.Stable && !Backend.AiRunning() && arm.Checked && hotkeys.Checked;} }
-        bool CanWrite { get {return !closing && !closeAfterWork && !busy && !confirming && !failed && state!=null && state.Known && state.Stable && !Backend.AiRunning() && arm.Checked;} }
+        bool CanPreview { get {return !editingSettings && !closing && !closeAfterWork && !confirming && !failed && state!=null && state.Known && state.Stable && !aiDetected && arm.Checked && hotkeys.Checked;} }
+        bool CanWrite { get {return !closing && !closeAfterWork && !confirming && !failed && state!=null && state.Known && state.Stable && !aiDetected && arm.Checked;} }
         async void Run(string label,Func<State> operation,bool diagnostics,bool periodic=false) {
             if(busy || polling || confirming || closing)return;
             State prior=state;
             bool autoArm=diagnostics && startup;
             if(diagnostics)startup=false;
             busy=!periodic;polling=periodic;poll.Stop();
-            if(diagnostics){failed=false;arm.Checked=false;state=null;}
+            if(diagnostics){intents.Clear();failed=false;arm.Checked=false;state=null;}
             if(!periodic){if(diagnostics)CancelSelection();status.Text=label+" in progress...";UpdateUi();}
             try {
                 State next=await Task.Run(operation);
-                state=next; failed=false;
+                state=next; failed=false;activeIntent=null;
                 bool changed=prior!=null && (!prior.SameProfile(next) || prior.Boost!=next.Boost);
-                bool ai=Backend.AiRunning();
+                bool ai=Backend.AiRunning();aiDetected=ai;
                 if(!next.Stable || !next.Known || ai || (periodic && changed)) {
-                    arm.Checked=false;
+                    intents.Clear();CancelSelection();arm.Checked=false;
                     if(periodic && changed) { backend.CancelRestoration(); Log("External profile/boost change detected; controls disarmed."); }
                 }
                 if(autoArm && next.Stable && next.Known && !ai && !closeAfterWork) {arm.Checked=true;Log("Startup compatibility checks passed; hardware controls enabled automatically.");}
@@ -555,121 +620,110 @@ namespace HotkeyManager {
                 if(!periodic || prior==null || changed || prior.Stable!=next.Stable) Log("Status: " + next.Describe());
                 hardware.Text=(backend.Model??"MSI Vector GP78 HX")+"\nEC firmware: "+backend.Firmware;
                 displayedRestore=backend.RestoreProfile;
-                if(!periodic && !diagnostics && !selection.HasValue && !boostSelection.HasValue && !queuedProfile.HasValue) {if(next.Known && next.Stable && !ai){if(label.StartsWith("Cooler Boost"))overlay.BoostPreview(next.BoostOn,true);else overlay.ProfilePreview(NameOf(next.Profile),true);}else overlay.Failure("State not verified");}
+                if(!periodic && !diagnostics && !selection.HasValue && !boostSelection.HasValue && intents.Count==0) {if(next.Known && next.Stable && !ai){if(label.StartsWith("Cooler Boost"))overlay.BoostPreview(next.BoostOn,true);else overlay.ProfilePreview(NameOf(next.Profile),true);}else overlay.Failure("State not verified");}
 
             } catch(Exception ex) {
-                backend.CancelRestoration();displayedRestore=null;state=null;failed=true;arm.Checked=false;UpdateIndicator();
+                backend.CancelRestoration();intents.Clear();activeIntent=null;CancelSelection();displayedRestore=null;state=null;failed=true;arm.Checked=false;UpdateIndicator();
                 hardware.Text=(backend.Model??"Hardware not identified")+"\nEC firmware: "+backend.Firmware;
                 status.Text="Stopped: see diagnostic log";Log(label+" FAILED: "+ex.ToString());
                 if(!diagnostics && !periodic)overlay.Failure("Control stopped - check log");
                 if(!diagnostics && !periodic && !Visible){tray.BalloonTipTitle="MSI control stopped";tray.BalloonTipText="Open the app and check diagnostics. Controls disabled.";tray.ShowBalloonTip(3000);}
                 if(!diagnostics && !periodic && Visible) MessageBox.Show(this,ex.Message+"\n\nControls are disabled until you refresh diagnostics and re-enable them. If a change was partially applied, restore the scenario in MSI Center.","Control stopped",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            } finally {busy=false;polling=false;requestedProfile=null;UpdateUi();if(closeAfterWork){exitRequested=true;BeginInvoke(new Action(Close));}else{if(!closing)poll.Start(); Action queued=pending;pending=null;if(queued!=null && !closing)queued();else if(queuedProfile.HasValue && !closing){Profile target=queuedProfile.Value;queuedProfile=null;StartProfile(target);}}}
+            } finally {busy=false;polling=false;activeIntent=null;UpdateUi();if(closeAfterWork){exitRequested=true;BeginInvoke(new Action(Close));}else{if(!closing)poll.Start(); Action queued=pending;pending=null;if(queued!=null && !closing)queued();else if(!closing)Pump();}}
         }
-        void Perform(string label,Func<State> action,Profile? explicitProfile=null) {
-            if(!CanWrite || pending!=null)return;
-            CancelSelection();
-            Profile target=state.Profile;
-            bool targetBoost=state.BoostOn;
-            if(label.StartsWith("Cooler Boost")) {targetBoost=!state.BoostOn;target=targetBoost?Profile.Extreme:(displayedRestore??state.Profile);}
-            else if(label.StartsWith("Next profile")) {Profile[] order={Profile.Extreme,Profile.Balanced,Profile.Silent};target=order[(Array.IndexOf(order,state.Profile)+1)%order.Length];}
-            else if(explicitProfile.HasValue)target=explicitProfile.Value;
-            if(label.StartsWith("Cooler Boost"))overlay.BoostPreview(targetBoost,false);else {requestedProfile=target;overlay.ProfilePreview(NameOf(target),false);}
-            if(polling){pending=()=>{if(CanWrite)Run(label,action,false);else overlay.Failure("Change cancelled - controls locked");};return;}
-            Run(label,action,false);
+        void Submit(Intent intent){
+            if(!CanWrite || pending!=null){overlay.CancelPreview();return;}
+            var projected=Project();if(intent.Target.HasValue && projected.Boost)return;
+            if(intents.Count>=8 && intents[intents.Count-1].Boost.HasValue!=intent.Boost.HasValue){overlay.Failure("Too many pending changes");return;}
+            AddIntent(intents,intent);if(intent.Boost.HasValue)overlay.BoostPreview(intent.Boost.Value,false);else overlay.ProfilePreview(NameOf(intent.Target.Value),false);
+            UpdateUi();Pump();
+        }
+        void Pump(){
+            if(busy || polling || confirming || closing || closeAfterWork || pending!=null)return;
+            if(!CanWrite){intents.Clear();return;}
+            while(intents.Count>0){
+                var intent=intents[0];intents.RemoveAt(0);State expected=state;
+                if(intent.Boost.HasValue && intent.Boost.Value==expected.BoostOn || intent.Target.HasValue && !expected.BoostOn && intent.Target.Value==expected.Profile){
+                    if(intents.Count==0 && !selection.HasValue && !boostSelection.HasValue){if(intent.Boost.HasValue)overlay.BoostPreview(expected.BoostOn,true);else overlay.ProfilePreview(NameOf(expected.Profile),true);}continue;}
+                if(intent.Target.HasValue && expected.BoostOn){intents.Clear();overlay.Failure("Turn off Cooler Boost first");return;}
+                activeIntent=intent;
+                if(intent.Boost.HasValue)Run("Cooler Boost",()=>backend.ToggleBoost(expected),false);
+                else Run("Selected profile",()=>backend.SetProfile(intent.Target.Value,expected),false);return;
+            }
+            UpdateUi();
         }
         void UpdateIndicator() {
-            bool verified=indicatorBox.Checked && !closing && !failed && state!=null && state.Known && state.Stable && !Backend.AiRunning();
+            bool verified=indicatorBox.Checked && !closing && !failed && state!=null && state.Known && state.Stable && !aiDetected;
             // The profile selector never changes this value; only verified EC readback does.
             indicator.SetProfile(verified?state.Profile:Profile.Unknown);
         }
         void UpdateUi() {
             UpdateIndicator();
-            arm.Enabled=!busy && !failed && state!=null && state.Known && state.Stable && !Backend.AiRunning();
-            boost.Enabled=CanWrite && (!state.BoostOn || state.Profile==Profile.Extreme);
-            foreach(var pair in tiles){bool active=state!=null && state.Known && state.Stable && state.Profile==pair.Key;pair.Value.Enabled=CanWrite && !state.BoostOn;pair.Value.FlatAppearance.BorderSize=active?2:1;pair.Value.FlatAppearance.BorderColor=active?ProfileIndicator.ProfileColor(pair.Key):Color.FromArgb(210,215,223);pair.Value.BackColor=active?Color.FromArgb(233,239,248):Color.White;}
-            refresh.Enabled=!busy;settingsButton.Enabled=!busy;
-            boost.Text=state==null || !state.Stable?"Unavailable":(state.BoostOn?"ON - turn off":"OFF - turn on");
+            arm.Enabled=!busy && !failed && state!=null && state.Known && state.Stable && !aiDetected;
+            var projected=Project();boost.Enabled=CanWrite && (!projected.Boost || projected.Profile==Profile.Extreme);
+            foreach(var pair in tiles){bool active=state!=null && state.Known && state.Stable && state.Profile==pair.Key;pair.Value.Enabled=CanWrite && !projected.Boost;pair.Value.FlatAppearance.BorderSize=active?2:1;pair.Value.FlatAppearance.BorderColor=active?ProfileIndicator.ProfileColor(pair.Key):(dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223));pair.Value.BackColor=active?(dark?Color.FromArgb(55,66,80):Color.FromArgb(233,239,248)):(dark?Color.FromArgb(43,46,54):Color.White);}
+            refresh.Enabled=!busy && intents.Count==0;
+            boost.Text=state==null || !state.Stable?"Unavailable":(projected.Boost?"ON - turn off":"OFF - turn on");
             Profile? restore=displayedRestore;
             current.Text="EC profile: "+(state==null?"Not verified":(state.Stable?NameOf(state.Profile):"Unverified"))+(state!=null && state.BoostOn?(restore.HasValue?"  (returns to "+NameOf(restore.Value)+")":"  (turn off boost to switch)"):"");
-            if(!editingSettings && arm.Checked && !closeAfterWork && !confirming && !failed && state!=null && state.Known && state.Stable && !Backend.AiRunning() && hotkeys.Checked) {EnableHook();EnableHotkeys();}else {RemoveHotkeys();RemoveHook();}
-            keysStatus.Text=hook!=IntPtr.Zero?"Custom shortcuts active":"Shortcuts inactive";
+            if((CanPreview && (modifier!=0 || boostModifier!=0)) || recording>=0 || swallowed.Count>0)EnableHook();else RemoveHook();
+            foreach(var pair in new[]{new KeyValuePair<Panel,Button>(homePage,homeNav),new KeyValuePair<Panel,Button>(diagnosticsWindow,diagNav),new KeyValuePair<Panel,Button>(settingsWindow,settingsButton)}){pair.Value.FlatAppearance.BorderSize=pair.Key.Visible?2:1;pair.Value.FlatAppearance.BorderColor=pair.Key.Visible?ProfileIndicator.ProfileColor(Profile.Balanced):(dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223));}
+            keysStatus.Text=editingSettings?"Changes apply when you leave Settings.":hook!=IntPtr.Zero?"Custom shortcuts active":"Shortcuts inactive";
         }
-        void EnableHotkeys() {
-            if(registered || !IsHandleCreated)return;
-            bool a=RegisterHotKey(Handle,1,fallbackModifiers|NoRepeat,(uint)fallbackBoost),b=RegisterHotKey(Handle,2,fallbackModifiers|NoRepeat,(uint)fallbackProfile);
-            if(a && b) {registered=true;return;}
-            if(a)UnregisterHotKey(Handle,1);if(b)UnregisterHotKey(Handle,2);
-            Log("Shortcut registration failed (another app may own Ctrl+Alt+arrow). GUI remains available."); 
-        }
-        void RemoveHotkeys(){if(registered && IsHandleCreated){UnregisterHotKey(Handle,1);UnregisterHotKey(Handle,2);} registered=false;}
-        void HideToTray(){tray.Visible=true;Hide();}
+        void HideToTray(){ShowPage(homePage);tray.Visible=true;Hide();}
         void RestoreWindow(){Show();WindowState=FormWindowState.Normal;Activate();tray.Visible=false;}
-        void EnableHook(){if(hook!=IntPtr.Zero || hookFailed)return;hookProc=KeyboardHook;rightCtrl=false;hook=SetWindowsHookEx(13,hookProc,GetModuleHandle(null),0);if(hook==IntPtr.Zero){hookFailed=true;Log("Right Ctrl hook failed: "+Marshal.GetLastWin32Error());}}
-        void RemoveHook(){queuedProfile=null;CancelSelection();if(hook!=IntPtr.Zero){UnhookWindowsHookEx(hook);hook=IntPtr.Zero;}rightCtrl=false;swallowed.Clear();hookFailed=false;}
+        void EnableHook(){if(hook!=IntPtr.Zero || hookFailed)return;hookProc=KeyboardHook;heldModifier=0;hook=SetWindowsHookEx(13,hookProc,GetModuleHandle(null),0);if(hook==IntPtr.Zero){hookFailed=true;Log("Keyboard hook failed: "+Marshal.GetLastWin32Error());}}
+        void RemoveHook(){CancelSelection();if(hook!=IntPtr.Zero){UnhookWindowsHookEx(hook);hook=IntPtr.Zero;}heldModifier=0;swallowed.Clear();hookFailed=false;}
         IntPtr KeyboardHook(int code,IntPtr wp,IntPtr lp){
             if(code>=0){int vk=Marshal.ReadInt32(lp), flags=Marshal.ReadInt32(lp,8);bool up=(flags&128)!=0;
                 if((flags&16)==0){
-                    if(NormalizeModifier(vk,flags,Marshal.ReadInt32(lp,4))==modifier) {
-                        bool wasHeld=rightCtrl; rightCtrl=!up;
-                        if(up && wasHeld)BeginInvoke(new Action(CommitSelection));
-                        else if(!up && !wasHeld)BeginInvoke(new Action(BeginSelection));
-                    }
-                    if(vk==boostKey || vk==profileKey){
-                        if(swallowed.Contains(vk)){if(up)swallowed.Remove(vk);return new IntPtr(1);}
-                        if(!up && rightCtrl && GetAsyncKeyState(modifier)<0 && OtherModifiersUp() && arm.Checked && hotkeys.Checked && !confirming && !closing && !closeAfterWork && !failed && state!=null && state.Known && state.Stable){
-                            swallowed.Add(vk);int key=vk;BeginInvoke(new Action(()=>{if(!CanPreview)return;if(key==boostKey && !busy && pending==null && (!state.BoostOn || state.Profile==Profile.Extreme)) {AdvanceBoostSelection();}if(key==profileKey && !state.BoostOn)AdvanceSelection();}));return new IntPtr(1);
+                    if(swallowed.Contains(vk)){if(up)swallowed.Remove(vk);return new IntPtr(1);}
+                    int key=NormalizeModifier(vk,flags,Marshal.ReadInt32(lp,4));
+                    if(recording>=0 && editingSettings && Visible){
+                        if(!up && vk==0x1B){swallowed.Add(vk);BeginInvoke(new Action(StopRecording));return new IntPtr(1);}
+                        if(!up && ValidKey(vk)){var mods=modifierKeys.Where(m=>GetAsyncKeyState(m)<0).ToArray();if(mods.Length==1 && OtherModifiersUp(mods[0])){int index=recording;int m=mods[0];swallowed.Add(vk);BeginInvoke(new Action(()=>{if(recording!=index)return;draft[index*2]=m;draft[index*2+1]=vk;StopRecording();}));return new IntPtr(1);}}
+                    }else if(CanPreview){
+                        if(modifierKeys.Contains(key) || key==0x5B || key==0x5C){
+                            if(up && heldModifier==key){heldModifier=0;BeginInvoke(new Action(CommitSelection));}
+                            else if(!up && key!=heldModifier){
+                                if(heldModifier!=0){heldModifier=0;BeginInvoke(new Action(CancelSelection));}
+                                else if((key==modifier || key==boostModifier) && OtherModifiersUp(key)){heldModifier=key;int held=key;BeginInvoke(new Action(()=>BeginSelection(held)));}
+                            }
+                        }else if(!up && heldModifier!=0 && GetAsyncKeyState(heldModifier)<0 && OtherModifiersUp(heldModifier)){
+                            bool isBoost=heldModifier==boostModifier && vk==boostKey;
+                            bool isProfile=heldModifier==modifier && vk==profileKey;
+                            if(isBoost || isProfile){swallowed.Add(vk);BeginInvoke(new Action(()=>{if(!CanPreview)return;if(isBoost)AdvanceBoostSelection();else AdvanceSelection();}));return new IntPtr(1);}else {heldModifier=0;BeginInvoke(new Action(CancelSelection));}
                         }
                     }
                 }
             }return CallNextHookEx(hook,code,wp,lp);
         }
-        void BeginSelection(){
-            if(!CanPreview || !OtherModifiersUp())return;
-            selection=queuedProfile??requestedProfile??state.Profile;selectionChanged=false;boostSelection=null;overlay.ProfilePreview(NameOf(selection.Value),false);
+        void BeginSelection(int held){
+            if(!CanPreview)return;var p=Project();selectionChanged=false;boostSelection=null;selection=null;
+            if(held==boostModifier && held!=modifier){boostSelection=p.Boost;overlay.BoostPreview(p.Boost,false);}
+            else {selection=p.Profile;overlay.ProfilePreview(NameOf(p.Profile),false);}
         }
         void CancelSelection(){if(!selection.HasValue && !boostSelection.HasValue)return;selection=null;boostSelection=null;overlay.CancelPreview();}
         void AdvanceBoostSelection(){
-            if(!CanWrite || !hotkeys.Checked || pending!=null)return;
-            selection=null;boostSelection=!(boostSelection??state.BoostOn);overlay.BoostPreview(boostSelection.Value,false);
+            if(!CanPreview)return;selection=null;boostSelection=!(boostSelection??Project().Boost);selectionChanged=true;overlay.BoostPreview(boostSelection.Value,false);
         }
         void AdvanceSelection(){
-            if(!CanPreview || state.BoostOn)return;
-            boostSelection=null;
-            int i=(Array.IndexOf(selectionOrder,selection??state.Profile)+1)%selectionOrder.Length;
-            selection=selectionOrder[i];selectionChanged=true;
-            overlay.Preview(NameOf(selectionOrder[(i+2)%3]),NameOf(selectionOrder[i]),NameOf(selectionOrder[(i+1)%3]));
+            if(!CanPreview || Project().Boost)return;boostSelection=null;
+            int i=(Array.IndexOf(selectionOrder,selection??Project().Profile)+1)%selectionOrder.Length;
+            selection=selectionOrder[i];selectionChanged=true;overlay.ProfilePreview(NameOf(selection.Value),false);
         }
         void CommitSelection(){
-            if(boostSelection.HasValue){
-                bool desired=boostSelection.Value;boostSelection=null;
-                if(!CanWrite || !hotkeys.Checked || pending!=null){overlay.CancelPreview();return;}
-                if(desired==state.BoostOn){overlay.BoostPreview(desired,true);return;}
-                State expectedBoost=state;
-                overlay.BoostPreview(desired,false);
-                Action commitBoost=()=>{if(CanWrite && hotkeys.Checked && state.SameProfile(expectedBoost) && state.Boost==expectedBoost.Boost)Run("Cooler Boost (Right Ctrl)",()=>backend.ToggleBoost(expectedBoost),false);else overlay.Failure("Selection cancelled");};
-                if(polling)pending=commitBoost;else commitBoost();return;
-            }
-            if(!selection.HasValue)return;
-            Profile target=selection.Value;selection=null;
+            var b=boostSelection;var p=selection;boostSelection=null;selection=null;
             if(!CanPreview){overlay.CancelPreview();return;}
-            if(!selectionChanged){overlay.ProfilePreview(NameOf(target),true);return;}
-            if(state.BoostOn){overlay.CancelPreview();return;}
-            if(busy || polling || pending!=null){queuedProfile=target;overlay.ProfilePreview(NameOf(target),true);return;}
-            StartProfile(target);
+            if(b.HasValue){if(selectionChanged)Submit(new Intent(b.Value));else overlay.BoostPreview(b.Value,true);}
+            else if(p.HasValue){if(selectionChanged)Submit(new Intent(p.Value));else overlay.ProfilePreview(NameOf(p.Value),true);}
         }
-        void StartProfile(Profile target){
-            if(!CanWrite || !hotkeys.Checked || state.BoostOn){overlay.Failure("Selection cancelled");return;}
-            if(target==state.Profile){if(!selection.HasValue && !boostSelection.HasValue)overlay.ProfilePreview(NameOf(target),true);return;}
-            State expected=state;requestedProfile=target;
-            if(!selection.HasValue && !boostSelection.HasValue)overlay.ProfilePreview(NameOf(target),false);
-            Run("Selected profile (Right Ctrl)",()=>backend.SetProfile(target,expected),false);
-        }
-        protected override void WndProc(ref Message m){if(m.Msg==WmHotkey){int id=m.WParam.ToInt32();if(CanWrite && registered){if(id==1 && (!state.BoostOn || state.Profile==Profile.Extreme))Perform("Cooler Boost (hotkey)",()=>backend.ToggleBoost(state)); if(id==2 && !state.BoostOn)Perform("Next profile (hotkey)",()=>backend.Cycle(state));}return;}base.WndProc(ref m);}
     }
     // Independent, non-interactive indicator. No EC access or hardware writes.
     sealed class ProfileIndicator : Form {
         int DotDip=9; const int MarginDip=0;
+        bool topLeft;
+        public void SetPosition(bool left){if(left==topLeft)return;topLeft=left;regionSize=0;RefreshPlacement();}
         public void SetSizeDip(int value){DotDip=Math.Max(4,Math.Min(20,value));RefreshPlacement();}
         readonly System.Windows.Forms.Timer placementTimer=new System.Windows.Forms.Timer { Interval=1000 };
         Profile profile=Profile.Unknown;
@@ -715,9 +769,9 @@ namespace HotkeyManager {
         static int Scaled(int dip,uint dpi) { return Math.Max(1,(int)Math.Round(dip*dpi/96.0)); }
         public static Color ProfileColor(Profile p) {
             switch(p) {
-                case Profile.Extreme:return Color.FromArgb(239,68,68);
-                case Profile.Balanced:return Color.FromArgb(59,130,246);
-                case Profile.Silent:return Color.FromArgb(34,197,94);
+                case Profile.Extreme:return Color.FromArgb(255,32,59);
+                case Profile.Balanced:return Color.FromArgb(0,140,255);
+                case Profile.Silent:return Color.FromArgb(0,220,101);
                 default:return Color.Transparent;
             }
         }
@@ -738,7 +792,7 @@ namespace HotkeyManager {
                 if(monitor==IntPtr.Zero || !GetMonitorInfo(monitor,ref info)) { if(Visible)Hide();return; }
                 var b=info.Bounds;
                 // Create the handle in its own DPI context, on the primary display.
-                if(!IsHandleCreated) Location=new Point(b.Right-MarginDip-DotDip,b.Top+MarginDip);
+                if(!IsHandleCreated) Location=new Point(topLeft?b.Left+MarginDip:b.Right-MarginDip-DotDip,b.Top+MarginDip);
                 IntPtr hwnd=Handle;
                 uint dpi=96;
                 try { uint value=GetDpiForWindow(hwnd); if(value!=0)dpi=value; }
@@ -746,11 +800,11 @@ namespace HotkeyManager {
                 // If the primary display changed, move immediately and re-read its DPI.
                 for(int pass=0;pass<2;pass++) {
                     int size=Scaled(DotDip,dpi), margin=Scaled(MarginDip,dpi);
-                    var target=new Rectangle(b.Right-margin-size,b.Top+margin,size,size);
+                    var target=new Rectangle(topLeft?b.Left+margin:b.Right-margin-size,b.Top+margin,size,size);
                     if(!Visible)Show();
                     int noRound=1;try{DwmSetWindowAttribute(hwnd,33,ref noRound,4);}catch(EntryPointNotFoundException){}
                     if(!SetWindowPos(hwnd,new IntPtr(-1),target.X,target.Y,size,size,0x0010|0x0200))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                    if(regionSize!=size){var shape=CreatePolygonRgn(new[]{new NativePoint{X=0,Y=0},new NativePoint{X=size,Y=0},new NativePoint{X=size,Y=size}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=size;}
+                    if(regionSize!=size){var shape=CreatePolygonRgn(new[]{new NativePoint{X=0,Y=0},new NativePoint{X=size,Y=0},new NativePoint{X=topLeft?0:size,Y=size}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=size;}
                     uint updated=dpi;
                     try { uint value=GetDpiForWindow(hwnd);if(value!=0)updated=value; }
                     catch(EntryPointNotFoundException) { }
@@ -791,7 +845,8 @@ namespace HotkeyManager {
         static GraphicsPath Rounded(Rectangle r,int radius){var path=new GraphicsPath();int d=radius*2;path.AddArc(r.X,r.Y,d,d,180,90);path.AddArc(r.Right-d,r.Y,d,d,270,90);path.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);path.AddArc(r.X,r.Bottom-d,d,d,90,90);path.CloseFigure();return path;}
         static void Tile(Graphics g,Rectangle r,bool active){using(var path=Rounded(r,8)){using(var b=new SolidBrush(Color.FromArgb(37,41,52)))g.FillPath(b,path);if(active)using(var p=new Pen(Color.White,1.5f))g.DrawPath(p,path);}}
         static void TextAt(Graphics g,string t,int x,int y,int w,Color c,float size){using(var f=new Font("Segoe UI",size))using(var b=new SolidBrush(c))using(var fmt=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center})g.DrawString(t,f,b,new RectangleF(x,y,w,24),fmt);}
-        public static Bitmap SymbolImage(int index){var bmp=new Bitmap(68,62);using(var g=Graphics.FromImage(bmp)){g.SmoothingMode=SmoothingMode.AntiAlias;DrawSymbol(g,index,34,30,Color.FromArgb(50,62,78));}return bmp;}
+        public static Bitmap SymbolImage(int index){return SymbolImage(index,Color.FromArgb(50,62,78));}
+        public static Bitmap SymbolImage(int index,Color color){var bmp=new Bitmap(68,62);using(var g=Graphics.FromImage(bmp)){g.SmoothingMode=SmoothingMode.AntiAlias;DrawSymbol(g,index,34,30,color);}return bmp;}
         static void DrawSymbol(Graphics g,int kind,int x,int y,Color c){var old=g.Save();g.TranslateTransform(x,y);using(var p=new Pen(c,2.4f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}){
             if(kind==0){g.DrawArc(p,-27,-27,54,54,135,270);for(int i=0;i<5;i++){double a=(135+i*67.5)*Math.PI/180;g.DrawLine(p,(float)(22*Math.Cos(a)),(float)(22*Math.Sin(a)),(float)(17*Math.Cos(a)),(float)(17*Math.Sin(a)));}g.DrawLine(p,0,0,-12,-12);g.DrawEllipse(p,-3,-3,6,6);}
             else if(kind==1){g.DrawLine(p,0,-22,0,25);g.DrawLine(p,-12,25,12,25);g.DrawLine(p,-25,-19,25,-19);g.DrawEllipse(p,-4,-23,8,8);foreach(int a in new[]{-19,19}){g.DrawLines(p,new[]{new Point(a,-14),new Point(a-10,6),new Point(a+10,6),new Point(a,-14)});g.DrawArc(p,a-10,-4,20,20,0,180);}}
@@ -865,10 +920,12 @@ namespace HotkeyManager {
         static void Fails(Action work){bool failed=false;try{work();}catch(InvalidOperationException){failed=true;}Assert(failed,"Expected safe refusal");}
         public static void Run(){
             const string observed = "17S1IMS1.1131127202316:19:46";
-            Assert(MainWindow.ValidMapping(0xA3,0x28,0x26,3,0x28,0x26),"Default mapping");
-            Assert(!MainWindow.ValidMapping(0xA3,0x28,0x28,3,0x28,0x26),"Reject duplicate selector keys");
-            Assert(!MainWindow.ValidMapping(0xA3,0x28,0x26,3,0x26,0x26),"Reject duplicate fallback keys");
-            Assert(!MainWindow.ValidMapping(0xA3,0x5B,0x26,3,0x28,0x26),"Reject unsupported key");
+            Assert(MainWindow.ValidMapping(0xA3,0x28,0xA3,0x26),"Default mapping");
+            Assert(!MainWindow.ValidMapping(0xA3,0x28,0xA3,0x28),"Reject duplicate selector keys");
+            Assert(MainWindow.ValidMapping(0xA3,0x28,0xA2,0x28),"Independent modifiers");
+            Assert(MainWindow.ValidMapping(0,0,0xA3,0x26),"Disabled shortcut");
+            Assert(!MainWindow.ValidMapping(0xA3,0x5B,0xA3,0x26),"Reject unsupported key");
+            MainWindow.TestQueue();
             Assert(Backend.NormalizeFirmware(observed)=="17S1IMS1.113","GP78 firmware plus timestamp regression");
             Assert(Backend.FirmwareAllowed("17S1IMS1.113"),"Known firmware rejected");
             Assert(Backend.FirmwareAllowed("17s1ims1.113 11272023 16:19:46"),"Separated timestamp rejected");
@@ -944,3 +1001,4 @@ namespace HotkeyManager {
         }
     }
 }
+
