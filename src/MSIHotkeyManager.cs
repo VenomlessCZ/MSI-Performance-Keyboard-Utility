@@ -18,8 +18,8 @@ using System.Reflection;
 
 [assembly: AssemblyProduct("MSI Performance Keyboard Utility")]
 [assembly: AssemblyTitle("MSI Performance Keyboard Utility")]
-[assembly: AssemblyVersion("1.0.6.0")]
-[assembly: AssemblyFileVersion("1.0.6.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 namespace HotkeyManager {
     enum Profile { Balanced, Extreme, Silent, Unknown }
@@ -436,8 +436,8 @@ namespace HotkeyManager {
             shortcutPath=Path.Combine(Path.GetDirectoryName(logPath),"shortcuts.txt"); LoadShortcuts();
             if(File.Exists(logPath) && new FileInfo(logPath).Length>1024*1024) { string previous=logPath+".previous"; if(File.Exists(previous)) File.Delete(previous); File.Move(logPath,previous); }
             backend=new Backend(Log);
-            Text="MSI Performance Keyboard Utility  |  1.0.6"; StartPosition=FormStartPosition.CenterScreen;
-            ClientSize=new Size(600,680); MinimumSize=new Size(580,620); AutoScaleMode=AutoScaleMode.Font;
+            Text="MSI Performance Keyboard Utility  |  1.0.7"; StartPosition=FormStartPosition.CenterScreen;
+            ClientSize=new Size(600,680); AutoScaleMode=AutoScaleMode.Font; var usable=Screen.FromPoint(new Point(0,0)).WorkingArea; int windowHeight=Math.Min(680,Math.Max(450,usable.Height-48)); MinimumSize=new Size(560,Math.Min(560,windowHeight)); ClientSize=new Size(600,windowHeight);
             Font=new Font("Segoe UI",10f); BackColor=Color.FromArgb(245,246,248);
             var root=Layout(8,18,new[]{38,38,28,112,32,55,44});
             var shell=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Padding=new Padding(8)};
@@ -465,14 +465,23 @@ namespace HotkeyManager {
             var diag=Layout(3,14,new[]{54});diag.RowStyles.Clear();diag.RowStyles.Add(new RowStyle(SizeType.Absolute,54));diag.RowStyles.Add(new RowStyle(SizeType.Percent,100));diag.RowStyles.Add(new RowStyle(SizeType.Absolute,44));diagnosticsWindow.Controls.Add(diag);
             hardware.Dock=DockStyle.Fill;hardware.Text="Checking hardware and EC firmware...";diag.Controls.Add(hardware,0,0);
             var diagButtons=Row();refresh.Text="Refresh / diagnose";copy.Text="Copy log";ButtonStyle(refresh);ButtonStyle(copy);diagButtons.Controls.Add(refresh,0,0);diagButtons.Controls.Add(copy,1,0);diag.Controls.Add(diagButtons,0,2);
-            var settings=Layout(13,16,new[]{30,36,36,35,34,32,40,40,36,30,38,38,36});settings.AutoScroll=true;settingsWindow.Controls.Add(settings);
+            settingsWindow.AutoScroll=true;settingsWindow.Padding=new Padding(0);
+            var settings=new TableLayoutPanel{Dock=DockStyle.Top,AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,ColumnCount=1,RowCount=18,Padding=new Padding(16,12,16,14),Margin=new Padding(0)};
+            settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            int[] settingHeights={34,34,34,40,28,8,34,34,44,44,40,28,8,34,42,42,42,16};
+            foreach(int height in settingHeights)settings.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+            settingsWindow.Controls.Add(settings);
             settings.Controls.Add(new Label{Text="General",Dock=DockStyle.Fill,Font=new Font("Segoe UI Semibold",12f)},0,0);
             arm.Text="Enable hardware controls (this session)";arm.Dock=DockStyle.Fill;settings.Controls.Add(arm,0,1);
-            hotkeys.Text="Enable global shortcuts (click a key field to change it)";hotkeys.Dock=DockStyle.Fill;hotkeys.Checked=ReadSetting("hotkeys.enabled","1")!="0";settings.Controls.Add(hotkeys,0,5);
+            hotkeys.Text="Enable global shortcuts";hotkeys.Dock=DockStyle.Fill;hotkeys.Checked=ReadSetting("hotkeys.enabled","1")!="0";settings.Controls.Add(hotkeys,0,7);
+            settings.Controls.Add(SectionDivider(),0,5);
+            settings.Controls.Add(new Label{Text="Keyboard shortcuts",Dock=DockStyle.Fill,Font=new Font("Segoe UI Semibold",12f)},0,6);
+            settings.Controls.Add(SectionDivider(),0,12);
+            settings.Controls.Add(new Label{Text="Appearance and indicator",Dock=DockStyle.Fill,Font=new Font("Segoe UI Semibold",12f)},0,13);
             var startupBox=new CheckBox { Text="Run at Windows sign-in (start in tray)", Dock=DockStyle.Fill, AutoSize=true };
             settings.Controls.Add(startupBox,0,2);
-            startupDelay=Math.Max(0,Math.Min(120,ReadIntSetting("startup.delay",10))); startupBox.Checked=StartupTask.Exists();
-            var delayBox=new NumericUpDown{Minimum=0,Maximum=120,Value=startupDelay,Width=65};var repair=new Button{Text="Repair startup",AutoSize=true};var delayRow=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false};delayRow.Controls.Add(new Label{Text="Startup delay (seconds)",AutoSize=true,Margin=new Padding(0,7,8,0)});delayRow.Controls.Add(delayBox);delayRow.Controls.Add(repair);settings.Controls.Add(delayRow,0,3);
+            startupDelay=Math.Max(0,Math.Min(120,ReadIntSetting("startup.delay",10))); startupBox.Checked=StartupTask.Exists();startupBox.Margin=new Padding(0);
+            var delayBox=new NumericUpDown{Minimum=0,Maximum=120,Value=startupDelay,Width=70,Height=28,Anchor=AnchorStyles.Left};var repair=new Button{Text="Repair startup",Width=112,Height=30,Anchor=AnchorStyles.Left};ButtonStyle(repair); var delayRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=new Padding(0)}; delayRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,142));delayRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,78));delayRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,120)); delayRow.Controls.Add(new Label{Text="Startup delay (seconds)",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,Margin=new Padding(0)},0,0);delayRow.Controls.Add(delayBox,1,0);delayRow.Controls.Add(repair,2,0);settings.Controls.Add(delayRow,0,3);
             startupStatus.Dock=DockStyle.Fill;startupStatus.AutoEllipsis=true;settings.Controls.Add(startupStatus,0,4);
             Action startupCheck=()=>{startupStatus.Text=!startupBox.Checked?"Startup disabled":StartupTask.Matches(startupDelay)?"Startup registered and verified":"Startup registration needs repair";};
             Action repairStartup=()=>{try{StartupTask.Set(startupBox.Checked,startupDelay);startupCheck();Log(startupStatus.Text);}catch(Exception ex){startupStatus.Text="Startup repair failed";Log(ex.Message);MessageBox.Show(this,ex.Message,"Startup");}};
@@ -490,9 +499,9 @@ namespace HotkeyManager {
             var sizeBox=new NumericUpDown { Minimum=4, Maximum=20, Value=9, Dock=DockStyle.Fill };
             string sizePath=indicatorPath+".size";
             try { int n; if(File.Exists(sizePath) && int.TryParse(File.ReadAllText(sizePath),out n))sizeBox.Value=Math.Max(4,Math.Min(20,n)); } catch {}
-            var sizePanel=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
-            sizePanel.Controls.Add(new Label {Text="Size (px)",AutoSize=true});sizeBox.Width=55;sizePanel.Controls.Add(sizeBox);
-            indicatorRow.Controls.Add(sizePanel,1,0);settings.Controls.Add(indicatorRow,0,11);
+            var sizePanel=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false,FlowDirection=FlowDirection.LeftToRight,Padding=new Padding(8,0,0,0),Margin=new Padding(0) };
+            sizePanel.Controls.Add(new Label {Text="Size (px)",AutoSize=true,Margin=new Padding(0,5,8,0)});sizeBox.Width=58;sizeBox.Height=28;sizeBox.Margin=new Padding(0,2,0,0);sizePanel.Controls.Add(sizeBox);
+            indicatorRow.Controls.Add(sizePanel,1,0);settings.Controls.Add(indicatorRow,0,15);
             indicator.SetSizeDip((int)sizeBox.Value);
             sizeBox.ValueChanged+=(sender,args)=>{indicator.SetSizeDip((int)sizeBox.Value);try{File.WriteAllText(sizePath,sizeBox.Value.ToString());}catch(Exception ex){Log("Indicator size setting: "+ex.Message);}};
             try { indicatorBox.Checked=!File.Exists(indicatorPath) || File.ReadAllText(indicatorPath).Trim()!="0"; }
@@ -507,10 +516,10 @@ namespace HotkeyManager {
             var position=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Fill};position.Items.AddRange(new[]{"Top right","Top left"});position.SelectedIndex=ReadSetting("indicator.position","right")=="left"?1:0;
             indicator.SetPosition(position.SelectedIndex==1);
             position.SelectedIndexChanged+=(a,b)=>{indicator.SetPosition(position.SelectedIndex==1);WriteSetting("indicator.position",position.SelectedIndex==1?"left":"right");};
-            var positionRow=Row();positionRow.Controls.Add(new Label{Text="Indicator position",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);positionRow.Controls.Add(position,1,0);settings.Controls.Add(positionRow,0,12);
+            var positionRow=Row();positionRow.Controls.Add(new Label{Text="Indicator position",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);positionRow.Controls.Add(position,1,0);positionRow.Margin=new Padding(0);settings.Controls.Add(positionRow,0,16);
             appearance=ReadSetting("appearance","System");if(!new[]{"System","Light","Dark"}.Contains(appearance))appearance="System";
             var theme=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Fill};theme.Items.AddRange(new[]{"System","Light","Dark"});theme.SelectedItem=appearance;
-            var themeRow=Row();themeRow.Controls.Add(new Label{Text="Appearance",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);themeRow.Controls.Add(theme,1,0);settings.Controls.Add(themeRow,0,10);
+            var themeRow=Row();themeRow.Margin=new Padding(0);themeRow.Controls.Add(new Label{Text="Appearance",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,Margin=new Padding(0)},0,0);themeRow.Controls.Add(theme,1,0);settings.Controls.Add(themeRow,0,14);
             theme.SelectedIndexChanged+=(a,b)=>{appearance=(string)theme.SelectedItem;WriteSetting("appearance",appearance);ApplyTheme(true);};
             themeTimer.Tick+=(a,b)=>ApplyTheme(false);themeTimer.Start();ApplyTheme(true);
             Deactivate+=(a,b)=>StopRecording();
@@ -524,7 +533,7 @@ namespace HotkeyManager {
             arm.CheckedChanged+=(s,e)=>{if(!arm.Checked){intents.Clear();CancelSelection();}UpdateUi();};
             hotkeys.CheckedChanged+=(s,e)=>{if(!hotkeys.Checked)CancelSelection();WriteSetting("hotkeys.enabled",hotkeys.Checked?"1":"0");UpdateUi();};
             copy.Click+=(s,e)=>{ try { string t; lock(logLock) t=File.ReadAllText(logPath); Clipboard.SetText(t); hardware.Text="Diagnostic log copied to clipboard."; } catch(Exception ex) { hardware.Text=ex.Message; } };
-            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.6 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
+            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.7 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
             FormClosing+=(s,e)=>{
                 if(!exitRequested && e.CloseReason==CloseReason.UserClosing && arm.Checked){
                     CancelSelection();confirming=true; var choice=MessageBox.Show(this,"Hardware control is enabled.\n\nYes: Hide to system tray and keep shortcuts active.\nNo: Exit completely and stop shortcuts.\nCancel: Keep window open.\n\nExiting does not change the current fan/profile setting.","MSI Performance Keyboard Utility",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);confirming=false;
@@ -555,10 +564,23 @@ namespace HotkeyManager {
         }
         void PaintTheme(Control c){
             Color bg=dark?Color.FromArgb(28,30,35):Color.FromArgb(245,246,248), surface=dark?Color.FromArgb(43,46,54):Color.White;
-            c.ForeColor=dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53);c.BackColor=(c is Button || c is TextBox || c is ComboBox || c is NumericUpDown)?surface:bg;
+            c.ForeColor=dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53);c.BackColor=(c.Tag is string && (string)c.Tag=="section-divider")?(dark?Color.FromArgb(78,84,96):Color.FromArgb(190,196,205)):((c is Button || c is TextBox || c is ComboBox || c is NumericUpDown)?surface:bg);
             var button=c as Button;if(button!=null){button.UseVisualStyleBackColor=false;button.FlatStyle=FlatStyle.Flat;button.FlatAppearance.BorderColor=dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223);}
+            var combo=c as ComboBox;
+            if(combo!=null){combo.FlatStyle=FlatStyle.Flat;combo.BackColor=surface;combo.ForeColor=dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53);if(combo.DrawMode!=DrawMode.OwnerDrawFixed){combo.DrawMode=DrawMode.OwnerDrawFixed;combo.ItemHeight=22;combo.DrawItem+=DrawComboItem;}combo.Invalidate();}
+            var numeric=c as NumericUpDown;if(numeric!=null){numeric.BackColor=surface;numeric.ForeColor=dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53);}
             foreach(Control child in c.Controls)PaintTheme(child);
         }
+        void DrawComboItem(object sender,DrawItemEventArgs e){
+            var combo=(ComboBox)sender;bool selected=(e.State&DrawItemState.Selected)!=0;
+            Color back=selected?(dark?Color.FromArgb(0,96,170):SystemColors.Highlight):(dark?Color.FromArgb(43,46,54):Color.White);
+            Color fore=selected?Color.White:(dark?Color.FromArgb(237,239,244):Color.FromArgb(40,45,53));
+            using(var brush=new SolidBrush(back))e.Graphics.FillRectangle(brush,e.Bounds);
+            string text=e.Index>=0?combo.Items[e.Index].ToString():combo.Text;
+            TextRenderer.DrawText(e.Graphics,text,combo.Font,e.Bounds,fore,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
+            if((e.State&DrawItemState.Focus)!=0)e.DrawFocusRectangle();
+        }
+        static Panel SectionDivider(){return new Panel{Dock=DockStyle.Fill,Height=1,Margin=new Padding(0,3,0,3),BackColor=Color.FromArgb(100,110,125),Tag="section-divider"};}
         string ReadSetting(string name,string fallback){try{string p=Path.Combine(Path.GetDirectoryName(logPath),name);return File.Exists(p)?File.ReadAllText(p).Trim():fallback;}catch{return fallback;}}
         int ReadIntSetting(string name,int fallback){int n;return int.TryParse(ReadSetting(name,""),out n)?n:fallback;}
         void WriteSetting(string name,string value){try{File.WriteAllText(Path.Combine(Path.GetDirectoryName(logPath),name),value);}catch(Exception ex){Log("Setting not saved: "+ex.Message);}}
@@ -579,9 +601,9 @@ namespace HotkeyManager {
                 line.Controls.Add(new Label{Text=i==0?"Profile selector":"Cooler Boost",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);ButtonStyle(recordButtons[i]);line.Controls.Add(recordButtons[i],1,0);
                 var disable=new Button{Text="Disable"};ButtonStyle(disable);line.Controls.Add(disable,2,0);
                 recordButtons[i].Click+=(a,b)=>{CancelSelection();recording=index;heldModifier=0;EnableHook();if(hook==IntPtr.Zero)recording=-1;UpdateRecordButtons();};
-                disable.Click+=(a,b)=>{StopRecording();draft[index*2]=draft[index*2+1]=0;UpdateRecordButtons();};layout.Controls.Add(line,0,6+i);}
-            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill};var save=new Button{Text="Apply shortcuts",AutoSize=true};var reset=new Button{Text="Restore defaults",AutoSize=true};buttons.Controls.Add(save);buttons.Controls.Add(reset);layout.Controls.Add(buttons,0,8);
-            keysStatus.Dock=DockStyle.Fill;layout.Controls.Add(keysStatus,0,9);
+                disable.Click+=(a,b)=>{StopRecording();draft[index*2]=draft[index*2+1]=0;UpdateRecordButtons();};line.Margin=new Padding(0);layout.Controls.Add(line,0,8+i);}
+            var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0),Padding=Padding.Empty};var save=new Button{Text="Apply shortcuts",AutoSize=true,Height=30,Margin=new Padding(0,0,8,0)};var reset=new Button{Text="Restore defaults",AutoSize=true,Height=30,Margin=new Padding(0)};buttons.Controls.Add(save);buttons.Controls.Add(reset);layout.Controls.Add(buttons,0,10);
+            keysStatus.Dock=DockStyle.Fill;layout.Controls.Add(keysStatus,0,11);
             reset.Click+=(a,b)=>{StopRecording();draft[0]=draft[2]=0xA3;draft[1]=0x28;draft[3]=0x26;UpdateRecordButtons();};
             save.Click+=(a,b)=>{StopRecording();if(!ValidMapping(draft[0],draft[1],draft[2],draft[3])){MessageBox.Show(this,"Select different shortcuts for each action.","Shortcut conflict");return;}modifier=draft[0];profileKey=draft[1];boostModifier=draft[2];boostKey=draft[3];WriteSetting("shortcuts.txt.v2",String.Join(",",draft));Log("Shortcut settings saved.");UpdateUi();};
             UpdateRecordButtons();
