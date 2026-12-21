@@ -367,8 +367,7 @@ namespace HotkeyManager {
             if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Queue projection failed");
             p.Apply(new Intent(true));p.Apply(new Intent(false));if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Boost restoration projection failed");
             p=new Projection{Profile=Profile.Balanced};var requestDuringBoost=new List<Intent>();
-            p.Apply(new Intent(true));AddIntent(requestDuringBoost,new Intent(Profile.Silent));
-            if(p.Boost){AddIntent(requestDuringBoost,new Intent(false));}
+            p.Apply(new Intent(true));AddIntent(requestDuringBoost,new Intent(false));AddIntent(requestDuringBoost,new Intent(Profile.Silent));
             foreach(var pending in requestDuringBoost)p.Apply(pending);
             if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Profile request during boost must turn boost off and apply target");
             p.Apply(new Intent(true));p.Apply(new Intent(Profile.Balanced));if(!p.Boost || p.Profile!=Profile.Extreme)throw new Exception("Profile while boosted");
