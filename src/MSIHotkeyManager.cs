@@ -18,8 +18,8 @@ using System.Reflection;
 
 [assembly: AssemblyProduct("MSI Performance Keyboard Utility")]
 [assembly: AssemblyTitle("MSI Performance Keyboard Utility")]
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 namespace HotkeyManager {
     enum Profile { Balanced, Extreme, Silent, Unknown }
@@ -366,6 +366,11 @@ namespace HotkeyManager {
             foreach(var i in q)p.Apply(i);
             if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Queue projection failed");
             p.Apply(new Intent(true));p.Apply(new Intent(false));if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Boost restoration projection failed");
+            p=new Projection{Profile=Profile.Balanced};var requestDuringBoost=new List<Intent>();
+            p.Apply(new Intent(true));AddIntent(requestDuringBoost,new Intent(Profile.Silent));
+            if(p.Boost){AddIntent(requestDuringBoost,new Intent(false));}
+            foreach(var pending in requestDuringBoost)p.Apply(pending);
+            if(p.Boost || p.Profile!=Profile.Silent)throw new Exception("Profile request during boost must turn boost off and apply target");
             p.Apply(new Intent(true));p.Apply(new Intent(Profile.Balanced));if(!p.Boost || p.Profile!=Profile.Extreme)throw new Exception("Profile while boosted");
             var mock=new MockEc{AutoBattery=true};
             using(var backend=new Backend(mock,_=>{})){
@@ -432,7 +437,7 @@ namespace HotkeyManager {
             shortcutPath=Path.Combine(Path.GetDirectoryName(logPath),"shortcuts.txt"); LoadShortcuts();
             if(File.Exists(logPath) && new FileInfo(logPath).Length>1024*1024) { string previous=logPath+".previous"; if(File.Exists(previous)) File.Delete(previous); File.Move(logPath,previous); }
             backend=new Backend(Log);
-            Text="MSI Performance Keyboard Utility  |  1.0.4"; StartPosition=FormStartPosition.CenterScreen;
+            Text="MSI Performance Keyboard Utility  |  1.0.5"; StartPosition=FormStartPosition.CenterScreen;
             ClientSize=new Size(600,680); MinimumSize=new Size(580,620); AutoScaleMode=AutoScaleMode.Font;
             Font=new Font("Segoe UI",10f); BackColor=Color.FromArgb(245,246,248);
             var root=Layout(8,18,new[]{38,38,28,112,32,55,44});
@@ -520,7 +525,7 @@ namespace HotkeyManager {
             arm.CheckedChanged+=(s,e)=>{if(!arm.Checked){intents.Clear();CancelSelection();}UpdateUi();};
             hotkeys.CheckedChanged+=(s,e)=>{if(!hotkeys.Checked)CancelSelection();WriteSetting("hotkeys.enabled",hotkeys.Checked?"1":"0");UpdateUi();};
             copy.Click+=(s,e)=>{ try { string t; lock(logLock) t=File.ReadAllText(logPath); Clipboard.SetText(t); hardware.Text="Diagnostic log copied to clipboard."; } catch(Exception ex) { hardware.Text=ex.Message; } };
-            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.4 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
+            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.5 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
             FormClosing+=(s,e)=>{
                 if(!exitRequested && e.CloseReason==CloseReason.UserClosing && arm.Checked){
                     CancelSelection();confirming=true; var choice=MessageBox.Show(this,"Hardware control is enabled.\n\nYes: Hide to system tray and keep shortcuts active.\nNo: Exit completely and stop shortcuts.\nCancel: Keep window open.\n\nExiting does not change the current fan/profile setting.","MSI Performance Keyboard Utility",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);confirming=false;
@@ -633,7 +638,15 @@ namespace HotkeyManager {
         }
         void Submit(Intent intent){
             if(!CanWrite || pending!=null){overlay.CancelPreview();return;}
-            var projected=Project();if(intent.Target.HasValue && projected.Boost)return;
+            var projected=Project();
+            // A profile request during Cooler Boost becomes an ordered shutdown,
+            // restoration and profile request. Never write profile registers with boost active.
+            if(intent.Target.HasValue && projected.Boost){
+                bool alreadyOff=intents.Any(x=>x.Boost.HasValue && !x.Boost.Value);
+                int needed=alreadyOff?1:2;
+                if(intents.Count+needed>8){overlay.Failure("Too many pending changes");return;}
+                if(!alreadyOff)AddIntent(intents,new Intent(false));
+            }
             if(intents.Count>=8 && intents[intents.Count-1].Boost.HasValue!=intent.Boost.HasValue){overlay.Failure("Too many pending changes");return;}
             AddIntent(intents,intent);if(intent.Boost.HasValue)overlay.BoostPreview(intent.Boost.Value,false);else overlay.ProfilePreview(NameOf(intent.Target.Value),false);
             UpdateUi();Pump();
@@ -661,7 +674,7 @@ namespace HotkeyManager {
             UpdateIndicator();
             arm.Enabled=!busy && !failed && state!=null && state.Known && state.Stable && !aiDetected;
             var projected=Project();boost.Enabled=CanWrite && (!projected.Boost || projected.Profile==Profile.Extreme);
-            foreach(var pair in tiles){bool active=state!=null && state.Known && state.Stable && state.Profile==pair.Key;pair.Value.Enabled=CanWrite && !projected.Boost;pair.Value.FlatAppearance.BorderSize=active?2:1;pair.Value.FlatAppearance.BorderColor=active?ProfileIndicator.ProfileColor(pair.Key):(dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223));pair.Value.BackColor=active?(dark?Color.FromArgb(55,66,80):Color.FromArgb(233,239,248)):(dark?Color.FromArgb(43,46,54):Color.White);}
+            foreach(var pair in tiles){bool active=state!=null && state.Known && state.Stable && state.Profile==pair.Key;pair.Value.Enabled=CanWrite;pair.Value.FlatAppearance.BorderSize=active?2:1;pair.Value.FlatAppearance.BorderColor=active?ProfileIndicator.ProfileColor(pair.Key):(dark?Color.FromArgb(81,87,100):Color.FromArgb(210,215,223));pair.Value.BackColor=active?(dark?Color.FromArgb(55,66,80):Color.FromArgb(233,239,248)):(dark?Color.FromArgb(43,46,54):Color.White);}
             refresh.Enabled=!busy && intents.Count==0;
             boost.Text=state==null || !state.Stable?"Unavailable":(projected.Boost?"ON - turn off":"OFF - turn on");
             Profile? restore=displayedRestore;
@@ -708,7 +721,7 @@ namespace HotkeyManager {
             if(!CanPreview)return;selection=null;boostSelection=!(boostSelection??Project().Boost);selectionChanged=true;overlay.BoostPreview(boostSelection.Value,false);
         }
         void AdvanceSelection(){
-            if(!CanPreview || Project().Boost)return;boostSelection=null;
+            if(!CanPreview)return;boostSelection=null;
             int i=(Array.IndexOf(selectionOrder,selection??Project().Profile)+1)%selectionOrder.Length;
             selection=selectionOrder[i];selectionChanged=true;overlay.ProfilePreview(NameOf(selection.Value),false);
         }
@@ -800,11 +813,15 @@ namespace HotkeyManager {
                 // If the primary display changed, move immediately and re-read its DPI.
                 for(int pass=0;pass<2;pass++) {
                     int size=Scaled(DotDip,dpi), margin=Scaled(MarginDip,dpi);
-                    var target=new Rectangle(topLeft?b.Left+margin:b.Right-margin-size,b.Top+margin,size,size);
+                    // Extend the window past the physical top/display edge. Windows clips
+                    // the region at monitor bounds, avoiding a 1px seam from DPI rounding.
+                    int bleed=Math.Max(2,Scaled(2,dpi)), width=size+bleed, height=size+bleed;
+                    int x=topLeft?b.Left+margin-bleed:b.Right-margin-size;
+                    int y=b.Top+margin-bleed;
                     if(!Visible)Show();
                     int noRound=1;try{DwmSetWindowAttribute(hwnd,33,ref noRound,4);}catch(EntryPointNotFoundException){}
-                    if(!SetWindowPos(hwnd,new IntPtr(-1),target.X,target.Y,size,size,0x0010|0x0200))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                    if(regionSize!=size){var shape=CreatePolygonRgn(new[]{new NativePoint{X=0,Y=0},new NativePoint{X=size,Y=0},new NativePoint{X=topLeft?0:size,Y=size}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=size;}
+                    if(!SetWindowPos(hwnd,new IntPtr(-1),x,y,width,height,0x0010|0x0200))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    if(regionSize!=width){var shape=CreatePolygonRgn(topLeft?new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=0,Y=height}}:new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=width,Y=height}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=width;}
                     uint updated=dpi;
                     try { uint value=GetDpiForWindow(hwnd);if(value!=0)updated=value; }
                     catch(EntryPointNotFoundException) { }
