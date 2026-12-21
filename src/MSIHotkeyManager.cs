@@ -18,8 +18,8 @@ using System.Reflection;
 
 [assembly: AssemblyProduct("MSI Performance Keyboard Utility")]
 [assembly: AssemblyTitle("MSI Performance Keyboard Utility")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
 
 namespace HotkeyManager {
     enum Profile { Balanced, Extreme, Silent, Unknown }
@@ -436,7 +436,7 @@ namespace HotkeyManager {
             shortcutPath=Path.Combine(Path.GetDirectoryName(logPath),"shortcuts.txt"); LoadShortcuts();
             if(File.Exists(logPath) && new FileInfo(logPath).Length>1024*1024) { string previous=logPath+".previous"; if(File.Exists(previous)) File.Delete(previous); File.Move(logPath,previous); }
             backend=new Backend(Log);
-            Text="MSI Performance Keyboard Utility  |  1.0.5"; StartPosition=FormStartPosition.CenterScreen;
+            Text="MSI Performance Keyboard Utility  |  1.0.6"; StartPosition=FormStartPosition.CenterScreen;
             ClientSize=new Size(600,680); MinimumSize=new Size(580,620); AutoScaleMode=AutoScaleMode.Font;
             Font=new Font("Segoe UI",10f); BackColor=Color.FromArgb(245,246,248);
             var root=Layout(8,18,new[]{38,38,28,112,32,55,44});
@@ -524,7 +524,7 @@ namespace HotkeyManager {
             arm.CheckedChanged+=(s,e)=>{if(!arm.Checked){intents.Clear();CancelSelection();}UpdateUi();};
             hotkeys.CheckedChanged+=(s,e)=>{if(!hotkeys.Checked)CancelSelection();WriteSetting("hotkeys.enabled",hotkeys.Checked?"1":"0");UpdateUi();};
             copy.Click+=(s,e)=>{ try { string t; lock(logLock) t=File.ReadAllText(logPath); Clipboard.SetText(t); hardware.Text="Diagnostic log copied to clipboard."; } catch(Exception ex) { hardware.Text=ex.Message; } };
-            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.5 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
+            Shown+=(s,e)=>{ Log("=== MSI Performance Keyboard Utility 1.0.6 ==="); if(startupBox.Checked && !startHidden && !StartupTask.Matches(startupDelay)) {try{StartupTask.Set(true,startupDelay);startupCheck();Log("Startup task repaired.");}catch(Exception ex){Log("Startup task repair failed: "+ex.Message);startupCheck();}} Log(startHidden?"Launched through Windows startup task":"Launched manually"); if(startHidden)HideToTray(); Run("Diagnostics",()=>startHidden?ConnectWithRetry():backend.Connect(),true); };
             FormClosing+=(s,e)=>{
                 if(!exitRequested && e.CloseReason==CloseReason.UserClosing && arm.Checked){
                     CancelSelection();confirming=true; var choice=MessageBox.Show(this,"Hardware control is enabled.\n\nYes: Hide to system tray and keep shortcuts active.\nNo: Exit completely and stop shortcuts.\nCancel: Keep window open.\n\nExiting does not change the current fan/profile setting.","MSI Performance Keyboard Utility",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);confirming=false;
@@ -740,7 +740,7 @@ namespace HotkeyManager {
         readonly System.Windows.Forms.Timer placementTimer=new System.Windows.Forms.Timer { Interval=1000 };
         Profile profile=Profile.Unknown;
         bool unavailable;
-        int regionSize;
+        int regionSize, regionHeight;
         [StructLayout(LayoutKind.Sequential)] struct NativePoint { public int X,Y; }
         [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left,Top,Right,Bottom; }
         [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public NativeRect Bounds,Work; public int Flags; }
@@ -794,6 +794,17 @@ namespace HotkeyManager {
             if(!Visible)RefreshPlacement();
             if(!unavailable && !placementTimer.Enabled)placementTimer.Start();
         }
+        internal static int EdgeBleed(bool adjacent,uint dpi){return adjacent?0:Math.Max(2,Scaled(2,dpi));}
+        bool HasAdjacentMonitor(NativeRect own,NativePoint probe,int side){
+            IntPtr next=MonitorFromPoint(probe,0);
+            if(next==IntPtr.Zero)return false;
+            var info=new MonitorInfo{Size=Marshal.SizeOf(typeof(MonitorInfo))};
+            if(!GetMonitorInfo(next,ref info))return false;
+            var r=info.Bounds;
+            if(side==0)return r.Right==own.Left && r.Top<own.Bottom && r.Bottom>own.Top;
+            if(side==1)return r.Left==own.Right && r.Top<own.Bottom && r.Bottom>own.Top;
+            return r.Bottom==own.Top && r.Left<own.Right && r.Right>own.Left;
+        }
         void RefreshPlacement() {
             if(profile==Profile.Unknown || unavailable || IsDisposed)return;
             IntPtr previous=IntPtr.Zero;
@@ -812,15 +823,21 @@ namespace HotkeyManager {
                 // If the primary display changed, move immediately and re-read its DPI.
                 for(int pass=0;pass<2;pass++) {
                     int size=Scaled(DotDip,dpi), margin=Scaled(MarginDip,dpi);
-                    // Extend the window past the physical top/display edge. Windows clips
-                    // the region at monitor bounds, avoiding a 1px seam from DPI rounding.
-                    int bleed=Math.Max(2,Scaled(2,dpi)), width=size+bleed, height=size+bleed;
-                    int x=topLeft?b.Left+margin-bleed:b.Right-margin-size;
-                    int y=b.Top+margin-bleed;
+                    int bleed=EdgeBleed(false,dpi);
+                    bool neighborTop=HasAdjacentMonitor(b,new NativePoint{X=b.Left+(b.Right-b.Left)/2,Y=b.Top-1},2);
+                    bool neighborSide=topLeft
+                        ? HasAdjacentMonitor(b,new NativePoint{X=b.Left-1,Y=b.Top+(b.Bottom-b.Top)/2},0)
+                        : HasAdjacentMonitor(b,new NativePoint{X=b.Right,Y=b.Top+(b.Bottom-b.Top)/2},1);
+                    // Extend beyond an outer edge so the clipped triangle is pixel-flush.
+                    // Never extend across an edge shared with another display.
+                    int sideBleed=neighborSide?0:bleed, topBleed=neighborTop?0:bleed;
+                    int width=size+sideBleed, height=size+topBleed;
+                    int x=topLeft?b.Left+margin-sideBleed:b.Right-margin-size;
+                    int y=b.Top+margin-topBleed;
                     if(!Visible)Show();
                     int noRound=1;try{DwmSetWindowAttribute(hwnd,33,ref noRound,4);}catch(EntryPointNotFoundException){}
                     if(!SetWindowPos(hwnd,new IntPtr(-1),x,y,width,height,0x0010|0x0200))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                    if(regionSize!=width){var shape=CreatePolygonRgn(topLeft?new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=0,Y=height}}:new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=width,Y=height}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=width;}
+                    if(regionSize!=width || regionHeight!=height){var shape=CreatePolygonRgn(topLeft?new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=0,Y=height}}:new[]{new NativePoint{X=0,Y=0},new NativePoint{X=width,Y=0},new NativePoint{X=width,Y=height}},3,1);if(shape==IntPtr.Zero)throw new InvalidOperationException("Could not create corner shape");if(SetWindowRgn(hwnd,shape,true)==0){DeleteObject(shape);throw new InvalidOperationException("Could not apply corner shape");}regionSize=width;regionHeight=height;}
                     uint updated=dpi;
                     try { uint value=GetDpiForWindow(hwnd);if(value!=0)updated=value; }
                     catch(EntryPointNotFoundException) { }
@@ -942,6 +959,10 @@ namespace HotkeyManager {
             Assert(MainWindow.ValidMapping(0,0,0xA3,0x26),"Disabled shortcut");
             Assert(!MainWindow.ValidMapping(0xA3,0x5B,0xA3,0x26),"Reject unsupported key");
             MainWindow.TestQueue();
+            Assert(ProfileIndicator.EdgeBleed(true,96)==0,"Indicator must not cross adjacent display edge");
+            Assert(ProfileIndicator.EdgeBleed(false,96)==2,"Indicator outer edge bleed");
+            Assert(ProfileIndicator.EdgeBleed(true,144)==0,"Indicator adjacent edge at high DPI");
+            Assert(ProfileIndicator.EdgeBleed(false,144)==3,"Indicator outer edge DPI scaling");
             Assert(Backend.NormalizeFirmware(observed)=="17S1IMS1.113","GP78 firmware plus timestamp regression");
             Assert(Backend.FirmwareAllowed("17S1IMS1.113"),"Known firmware rejected");
             Assert(Backend.FirmwareAllowed("17s1ims1.113 11272023 16:19:46"),"Separated timestamp rejected");

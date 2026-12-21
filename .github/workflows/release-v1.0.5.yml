@@ -1,11 +1,6 @@
 name: Build and verify MSI Utility v1.0.5
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - '.github/workflows/release-v1.0.5.yml'
 
 permissions:
   contents: read
